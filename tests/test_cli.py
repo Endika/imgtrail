@@ -8,6 +8,7 @@ import re
 import sys
 import threading
 import time
+import webbrowser
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -54,8 +55,11 @@ class CannedVision(VisionSearchEngine):
         super().__init__("a-key")
         self.answers = list(answers or [])
         self.closed = False
+        self.failure: Exception | None = None
 
     def search(self, images: Any) -> Any:
+        if self.failure:
+            raise self.failure
         return [self.parse(json.dumps(self.answers.pop(0) if self.answers else {})) for _ in images]
 
     def close(self) -> None:
@@ -611,10 +615,7 @@ class TestScan:
     def test_the_engine_is_closed_even_when_the_search_fails(
         self, album_dir: Path, tmp_path: Path, vision: CannedVision
     ) -> None:
-        def explode(_images: Any) -> Any:
-            raise RuntimeError("quota")
-
-        vision.search = explode  # type: ignore[method-assign]
+        vision.failure = RuntimeError("quota")
 
         with pytest.raises(RuntimeError, match="quota"):
             run(tmp_path, "scan", str(album_dir), "--api-key", "k")
@@ -1264,7 +1265,7 @@ class TestReportAndStatus:
         self, tmp_path: Path, ui: RecordingConsole, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         opened: list[str] = []
-        monkeypatch.setattr(cli.webbrowser, "open", opened.append)
+        monkeypatch.setattr(webbrowser, "open", opened.append)
         out = tmp_path / "r.html"
 
         run(tmp_path, "report", "--out", str(out), "--open")
@@ -1275,7 +1276,7 @@ class TestReportAndStatus:
         self, tmp_path: Path, ui: RecordingConsole, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         opened: list[str] = []
-        monkeypatch.setattr(cli.webbrowser, "open", opened.append)
+        monkeypatch.setattr(webbrowser, "open", opened.append)
 
         run(tmp_path, "report", "--out", str(tmp_path / "r.html"))
 
@@ -1498,6 +1499,22 @@ class TestParser:
             main(["reparse", "--help"])
 
         assert "[--ignore-domain DOMAIN]" in capsys.readouterr().out
+
+    def test_the_domain_to_ignore_is_named_in_the_scan_usage_too(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        with pytest.raises(SystemExit):
+            main(["scan", "x", "--help"])
+
+        assert "[--ignore-domain DOMAIN]" in capsys.readouterr().out
+
+    def test_reparse_takes_every_option(self) -> None:
+        args = build_parser().parse_args(
+            ["reparse", "--ignore-domain", "a.com", "--ignore-domain", "b.com",
+             "--no-verify", "--workers", "3"]
+        )  # fmt: skip
+
+        assert (args.ignore_domain, args.no_verify, args.workers) == (["a.com", "b.com"], True, 3)
 
     def test_the_json_file_is_named_in_the_usage(self, capsys: pytest.CaptureFixture[str]) -> None:
         with pytest.raises(SystemExit):
