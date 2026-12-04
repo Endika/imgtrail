@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import random
@@ -13,6 +14,11 @@ from PIL import Image, ImageDraw
 
 from imgtrail.adapters.sqlite_repository import SqliteRepository
 from imgtrail.domain import Match, MatchKind, SearchAnswer
+
+
+def digest(data: bytes) -> str:
+    """Compare encoded images by this: on a mismatch pytest diffs every byte, for minutes."""
+    return hashlib.sha256(data).hexdigest()
 
 
 def image_bytes(seed: int, size: tuple[int, int] = (400, 400)) -> bytes:
