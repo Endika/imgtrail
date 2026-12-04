@@ -31,10 +31,12 @@ def image_bytes(seed: int, size: tuple[int, int] = (400, 400)) -> bytes:
     return buffer.getvalue()
 
 
-def flat_bytes(size: tuple[int, int] = (400, 400)) -> bytes:
+def flat_bytes(
+    size: tuple[int, int] = (400, 400), color: tuple[int, int, int] = (0, 0, 0)
+) -> bytes:
     """A frame with nothing in it — a black story, a blank export. pHash has no purchase."""
     buffer = io.BytesIO()
-    Image.new("RGB", size, (0, 0, 0)).save(buffer, format="PNG")
+    Image.new("RGB", size, color).save(buffer, format="PNG")
     return buffer.getvalue()
 
 
