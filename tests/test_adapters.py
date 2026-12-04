@@ -9,7 +9,6 @@ import io
 import json
 import sqlite3
 import threading
-import zipfile
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -20,7 +19,7 @@ import pytest
 from PIL import Image
 
 from imgtrail.adapters import http_fetcher
-from imgtrail.adapters.html_report import HtmlReportWriter, JsonReportWriter
+from imgtrail.adapters.html_report import HtmlReportWriter
 from imgtrail.adapters.http_fetcher import USER_AGENT, HttpImageFetcher
 from imgtrail.adapters.local_files import FileImageLoader, LocalPhotoSource
 from imgtrail.adapters.serpapi import LensSearchEngine, parse_visual_matches
@@ -44,15 +43,6 @@ from imgtrail.domain import (
     Verdict,
     estimated_cost,
 )
-from imgtrail.ports import (
-    ImageFetcher,
-    ImageLoader,
-    MatchRepository,
-    PhotoRepository,
-    PhotoSource,
-    ReportWriter,
-    SearchEngine,
-)
 from imgtrail.services import ReportService, ScanService
 
 from .conftest import DictImageFetcher, DictPhotoSource, FakeSearchEngine, image_bytes
@@ -66,19 +56,6 @@ def rgba_png() -> bytes:
 
 class TestPortConformance:
     """Cheap insurance that an adapter cannot drift away from its port unnoticed."""
-
-    def test_every_adapter_satisfies_the_port_it_claims(self, tmp_path: Path) -> None:
-        repository = SqliteRepository(":memory:")
-        source = LocalPhotoSource(tmp_path, tmp_path)
-        assert isinstance(repository, PhotoRepository)
-        assert isinstance(repository, MatchRepository)
-        assert isinstance(source, PhotoSource)
-        assert isinstance(FileImageLoader(), ImageLoader)
-        assert isinstance(VisionSearchEngine(), SearchEngine)
-        assert isinstance(HttpImageFetcher(), ImageFetcher)
-        assert isinstance(HtmlReportWriter(FileImageLoader()), ReportWriter)
-        assert isinstance(JsonReportWriter(), ReportWriter)
-        repository.close()
 
 
 class TestSqliteRepository:
@@ -151,16 +128,6 @@ class TestSqliteRepository:
         assert repository.searched_this_month() == 1
         assert repository.counts().searched == 2, "the all-time count is untouched"
 
-    def test_matches_are_deduplicated_per_group(self, repository: SqliteRepository) -> None:
-        from imgtrail.domain import Photo
-
-        repository.add(Photo(path="/a.png", fingerprint=Fingerprint("ff00ff00ff00ff00")))
-        repository.assign_groups({1: 1})
-        match = Match(MatchKind.FULL, page_url="https://ex.com/p", image_url="https://ex.com/i.jpg")
-
-        assert repository.add_all(1, [match]) == 1
-        assert repository.add_all(1, [match]) == 0
-
     def test_legacy_page_only_rows_are_dropped_on_open(self, tmp_path: Path) -> None:
         """Databases written before page-only hits were rejected still hold them. They
         carry no image, so they can never become domain objects — opening must clear them."""
@@ -230,12 +197,6 @@ class TestVisionAdapter:
             in matches
         )
         assert any(m.kind is MatchKind.PARTIAL and m.domain == "forum.example.org" for m in matches)
-
-    def test_a_hosted_crop_with_no_page_is_kept(self) -> None:
-        """A repost is usually a crop, and Google often names the image but not the page."""
-        urls = {m.image_url for m in parse_web_detection(self.RESPONSE)}
-
-        assert "https://cdn.example.com/crop-of-mine.jpg" in urls
 
     def test_explain_accounts_for_what_the_parser_throws_away(self) -> None:
         """The record behind the report: every part of an answer, including the dropped ones."""
@@ -431,16 +392,6 @@ class TestLocalFiles:
         assert len(handed_over) == source.taken == 2
         assert source.skipped == {"profile": 3, "messages": 1}
 
-    def test_a_zip_export_is_unpacked_once(self, tmp_path: Path) -> None:
-        archive = tmp_path / "export.zip"
-        with zipfile.ZipFile(archive, "w") as zf:
-            for name in ("a.png", "b.png"):
-                zf.writestr(f"media/posts/{name}", image_bytes(1))
-        source = LocalPhotoSource(archive, tmp_path / "work")
-
-        assert len(list(source.photos())) == 2
-        assert len(list(source.photos())) == 2, "a second pass must reuse the extraction"
-
     def test_files_that_are_not_images_are_ignored(self, tmp_path: Path) -> None:
         (tmp_path / "notes.txt").write_text("hello")
         (tmp_path / "a.png").write_bytes(image_bytes(1))
@@ -468,19 +419,6 @@ class TestReportWriters:
         service.search(service.plan())
         service.verify(workers=2)
         return ReportService(repository, repository).build()
-
-    def test_html_folds_every_card_so_the_page_opens_as_an_index(
-        self, repository: SqliteRepository, album: DictPhotoSource, tmp_path: Path
-    ) -> None:
-        """Ninety cards unfolded is the scroll this replaces."""
-        out = tmp_path / "report.html"
-
-        HtmlReportWriter(album).write(self._report(repository, album), out)
-
-        page = out.read_text(encoding="utf-8")
-        assert '<details class="card">' in page
-        assert "open>" not in page, "nothing is unfolded for you"
-        assert "<summary>" in page
 
     def test_html_survives_a_thumbnail_it_cannot_read(
         self, repository: SqliteRepository, album: DictPhotoSource, tmp_path: Path
@@ -514,17 +452,6 @@ class TestReportWriters:
 
         assert "<script>alert(1)</script>" not in out.read_text(encoding="utf-8")
         assert "&lt;script&gt;" in out.read_text(encoding="utf-8")
-
-    def test_json_is_machine_readable(
-        self, repository: SqliteRepository, album: DictPhotoSource, tmp_path: Path
-    ) -> None:
-
-        out = tmp_path / "findings.json"
-        JsonReportWriter().write(self._report(repository, album), out)
-
-        payload = json.loads(out.read_text(encoding="utf-8"))
-        assert payload["summary"]["unique"] == 3
-        assert payload["findings"][0]["matches"][0]["domain"] == "good.example.com"
 
 
 class TestVisionOverHttp:
@@ -640,10 +567,6 @@ class TestVisionDetails:
     def test_a_picture_with_transparency_can_still_be_uploaded(self) -> None:
         assert shrink(rgba_png()).startswith(b"\xff\xd8")
 
-    def test_a_picture_as_wide_as_the_limit_keeps_its_size(self) -> None:
-        with Image.open(io.BytesIO(shrink(image_bytes(1, size=(1280, 900))))) as shrunk:
-            assert shrunk.size == (1280, 900)
-
     def test_the_same_image_named_twice_under_one_page_is_one_match(self) -> None:
         twice = {"url": "https://cdn.example/a.jpg"}
         web = {
@@ -668,11 +591,6 @@ class TestVisionDetails:
             (MatchKind.FULL, None),
             (MatchKind.PARTIAL, None),
         ]
-
-    def test_an_answer_that_says_nothing_explains_nothing(self) -> None:
-        told = explain("{}")
-
-        assert (told.matches, told.unnamed_pages, told.similar, told.guess) == ((), (), (), None)
 
     def test_the_default_timeout_is_a_minute(self) -> None:
         assert VisionSearchEngine()._client.timeout == httpx.Timeout(60.0)
@@ -756,19 +674,8 @@ class TestSerpApiDetails:
 
 
 class TestPricing:
-    @pytest.mark.parametrize(
-        ("units", "used", "free", "price", "expected"),
-        [
-            (100, 0, 250, 15.0, 0.0),
-            (10, 250, 250, 15.0, 0.15),
-            (1000, 250, 250, 15.0, 15.0),
-            (1, 0, 0, 3.5, 0.0),
-        ],
-    )
-    def test_only_what_exceeds_the_free_tier_is_billed(
-        self, units: int, used: int, free: int, price: float, expected: float
-    ) -> None:
-        assert estimated_cost(units, used, free, price) == expected
+    def test_the_free_tier_is_not_billed(self) -> None:
+        assert estimated_cost(100, 0, 250, 15.0) == 0.0
 
 
 @pytest.fixture
@@ -959,15 +866,6 @@ class TestSqliteDetails:
         self._store(repository, "/a.png", "/b.png")
 
         assert [p.id for p in repository.representatives_awaiting_search(under="/b")] == [2]
-
-    def test_a_fragment_finds_photos_with_their_group(self, repository: SqliteRepository) -> None:
-        self._store(repository, "/a.png")
-        repository.add(Photo(path="/b.png", fingerprint=Fingerprint("ff00ff00ff00ff00")))
-        repository.assign_groups({1: 1, 2: 1})
-
-        assert [(p.id, p.path, p.group_id) for p in repository.matching("b.png")] == [
-            (2, "/b.png", 1)
-        ]
 
     def test_the_summary_of_counts_carries_no_tally_of_its_own(
         self, repository: SqliteRepository

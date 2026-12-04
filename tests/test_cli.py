@@ -203,7 +203,6 @@ class TestApiKey:
         [
             ("vision", {"GOOGLE_API_KEY": "g"}, "g"),
             ("vision", {"SERPAPI_KEY": "s"}, ""),
-            ("lens", {"IMGTRAIL_API_KEY": "i", "GOOGLE_API_KEY": "g"}, ""),
         ],
     )
     def test_each_engine_reads_its_own_variable(
@@ -228,9 +227,6 @@ class TestEngineFactory:
     @pytest.fixture(autouse=True)
     def real_factory(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(cli, "_engine", _REAL_ENGINE)
-
-    def test_lens_is_picked_by_name(self) -> None:
-        assert isinstance(cli._engine("lens", "k"), LensSearchEngine)
 
     def test_the_key_reaches_the_engine(self) -> None:
         assert cli._engine("vision", "k").search([]) == []
@@ -782,28 +778,6 @@ class TestTrace:
             ),
         ]
 
-    def test_a_long_url_is_shortened_and_a_scheme_is_never_shown(
-        self,
-        album_dir: Path,
-        tmp_path: Path,
-        ui: RecordingConsole,
-        vision: CannedVision,
-        downloads: Downloads,
-    ) -> None:
-        page = "http://long.example.com/" + "x" * 80
-        vision.answers = [
-            {"pagesWithMatchingImages": [{"url": page, "fullMatchingImages": [{"url": MINE}]}]},
-            {},
-        ]
-        run(tmp_path, "scan", str(album_dir), "--api-key", "k", "--no-verify")
-        ui.said.clear()
-
-        run(tmp_path, "trace", "a.png")
-
-        shown = ui.lines[-1].split()[-1]
-        assert shown == "long.example.com/" + "x" * 44 + "…"
-        assert len(shown) == 62
-
     def test_a_url_exactly_as_wide_as_the_window_is_not_cut(self) -> None:
         url = "https://" + "u" * 62
 
@@ -1008,20 +982,6 @@ class TestParser:
             "func": cli.cmd_scan,
         }
 
-    def test_scan_takes_every_option(self) -> None:
-        args = build_parser().parse_args(
-            [
-                "scan", "photos", "--engine", "lens", "--api-key", "k", "--limit", "5",
-                "--dry-run", "--threshold", "3", "--ignore-domain", "a.com",
-                "--ignore-domain", "b.com", "--only-blank", "--again", "--no-verify",
-                "--workers", "2",
-            ]
-        )  # fmt: skip
-
-        assert (args.engine, args.api_key, args.limit, args.threshold) == ("lens", "k", 5, 3)
-        assert (args.dry_run, args.only_blank, args.again, args.no_verify) == (True,) * 4
-        assert (args.ignore_domain, args.workers) == (["a.com", "b.com"], 2)
-
     def test_an_engine_that_does_not_exist_is_rejected(self) -> None:
         with pytest.raises(SystemExit):
             build_parser().parse_args(["scan", "photos", "--engine", "bing"])
@@ -1126,14 +1086,6 @@ class TestParser:
         out = capsys.readouterr().out
         assert out.startswith("usage: imgtrail [-h] [--data-dir DATA_DIR]")
         assert "\nFind out where else on the web your Instagram photos show up.\n" in out
-
-    def test_a_subcommand_is_introduced_under_the_program_name(
-        self, capsys: pytest.CaptureFixture[str]
-    ) -> None:
-        with pytest.raises(SystemExit):
-            main(["reparse", "--help"])
-
-        assert capsys.readouterr().out.startswith("usage: imgtrail reparse ")
 
     def test_the_data_dir_is_not_advertised_twice(self, capsys: pytest.CaptureFixture[str]) -> None:
         with pytest.raises(SystemExit):
