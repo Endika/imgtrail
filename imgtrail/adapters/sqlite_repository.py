@@ -97,7 +97,8 @@ class SqliteRepository:
     def __init__(self, database: Path | str) -> None:
         if isinstance(database, Path):
             database.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(database, check_same_thread=False)
+        # None reads as False here; the other variants of this line are killed by the tests.
+        self._conn = sqlite3.connect(database, check_same_thread=False)  # pragma: no mutate
         self._conn.row_factory = sqlite3.Row
         self._conn.executescript(SCHEMA)
         self._migrate()

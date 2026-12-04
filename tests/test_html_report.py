@@ -163,6 +163,15 @@ class TestHtml:
             '/no-host.jpg</a><span class="meta">&#916;0</span></li></ul></details>'
         ) in page
 
+    def test_cards_follow_one_another_with_nothing_between_them(self, tmp_path: Path) -> None:
+        page = written_page(FULL, tmp_path, LOADER)
+
+        assert (
+            "Café</a></li></ul></details>"
+            '<details class="card"><summary><img src="T" alt="">'
+            '<span><span class="name">b.png</span>'
+        ) in page
+
     def test_a_photo_with_two_copies_says_so(self, tmp_path: Path) -> None:
         twice = Finding(BUSY.photo, 2, BUSY.matches[:1])
 

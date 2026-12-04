@@ -97,7 +97,7 @@ def explain(payload: str) -> Explanation:
         and not page.get("fullMatchingImages")
         and not page.get("partialMatchingImages")
     ]
-    labels = web.get("bestGuessLabels", [])
+    labels = web.get("bestGuessLabels")
     return Explanation(
         matches=tuple(parse_web_detection(web)),
         unnamed_pages=tuple(dict.fromkeys(unnamed)),

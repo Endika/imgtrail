@@ -433,10 +433,10 @@ class TestReparsing:
         engine = FakeSearchEngine([[blog()]])
         service, _, _ = build(repository, album, engine)
         service.index(album)
-        service.search(service.plan())
+        service.search(service.plan(), own_platforms={"blog.example.com"})
 
         assert service.reparse(own_platforms={"blog.example.com"}) == 0
-        assert repository.awaiting_verdict() != []
+        assert repository.awaiting_verdict() == []
 
     def test_an_existing_verdict_is_not_thrown_away(
         self, repository: SqliteRepository, album: DictPhotoSource
