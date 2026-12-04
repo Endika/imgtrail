@@ -39,7 +39,7 @@ API_KEY_HELP = {
 }
 
 
-def _api_key(explicit: str | None, engine: str = "vision") -> str:
+def _api_key(explicit: str | None, engine: str) -> str:
     if explicit:
         return explicit
     if engine == "lens":
@@ -169,14 +169,15 @@ def cmd_reparse(args: argparse.Namespace) -> int:
     data_dir = Path(args.data_dir)
     platforms = OWN_PLATFORMS | frozenset(args.ignore_domain or [])
     with _repository(data_dir) as repository, HttpImageFetcher() as fetcher:
-        seen = 0
+        seen = False
         for name in ("vision", "lens"):
             engine = _engine(name)
             stored = len(repository.all(engine.name))
-            seen += stored
             if not stored:
                 continue
-            service = ScanService(
+            seen = True
+            # Reparsing reads the archive and writes matches; the other four are never touched.
+            service = ScanService(  # pragma: no mutate
                 repository, repository, engine, FileImageLoader(), fetcher, repository
             )
             recovered = service.reparse(platforms)
@@ -188,13 +189,9 @@ def cmd_reparse(args: argparse.Namespace) -> int:
         if not seen:
             console.print("[dim]No archived answers yet — nothing to re-read.[/]")
         if not args.no_verify:
-            service = ScanService(
-                repository,
-                repository,
-                _engine("vision"),
-                FileImageLoader(),
-                fetcher,
-                repository,
+            # Verifying reads the pending matches and the fetcher; the engine is a stand-in.
+            service = ScanService(  # pragma: no mutate
+                repository, repository, _engine("vision"), FileImageLoader(), fetcher, repository
             )
             _verify(service, repository, args.workers)
     console.print(f"\nDone. Run [bold]imgtrail --data-dir {data_dir} report[/] for the report.")
@@ -331,7 +328,9 @@ def build_parser() -> argparse.ArgumentParser:
     # explain that a flag goes on the left is a tool with the flag in the wrong place.
     # SUPPRESS matters: without it argparse would overwrite the outer value with this
     # one's default every time the subcommand omitted it.
-    anywhere = argparse.ArgumentParser(add_help=False)
+    # add_help is only tested for truthiness, so None is as good as False; True would clash
+    # with -h and fails every parse, so nothing is lost by silencing the line.
+    anywhere = argparse.ArgumentParser(add_help=False)  # pragma: no mutate
     anywhere.add_argument("--data-dir", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
 
     sub = parser.add_subparsers(dest="command", required=True)
