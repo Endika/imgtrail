@@ -177,7 +177,8 @@ def cmd_reparse(args: argparse.Namespace) -> int:
             if not stored:
                 continue
             seen = True
-            # Reparsing reads the archive and writes matches; the other four are never touched.
+            # Reparsing needs the engine, the archive and the match store; the photo store,
+            # the loader and the fetcher are never touched, so a None there cannot be seen.
             service = ScanService(  # pragma: no mutate
                 repository, repository, engine, FileImageLoader(), fetcher, repository
             )
@@ -190,7 +191,8 @@ def cmd_reparse(args: argparse.Namespace) -> int:
         if not seen:
             console.print("[dim]No archived answers yet — nothing to re-read.[/]")
         if not args.no_verify:
-            # Verifying reads the pending matches and the fetcher; the engine is a stand-in.
+            # Verifying needs the match store and the fetcher; the other four are never touched
+            # (the engine is a stand-in), so a None there cannot be seen.
             service = ScanService(  # pragma: no mutate
                 repository, repository, _engine("vision"), FileImageLoader(), fetcher, repository
             )
