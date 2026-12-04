@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 import pytest
 
 from imgtrail.domain import (
@@ -30,6 +32,9 @@ class TestFingerprint:
         one, two = Fingerprint.of(image_bytes(3)), Fingerprint.of(image_bytes(4))
         assert one.distance_to(one) == 0
         assert one.distance_to(two) == two.distance_to(one)
+
+    def test_a_fingerprint_is_sixty_four_bits_in_hex(self) -> None:
+        assert re.fullmatch(r"[0-9a-f]{16}", Fingerprint.of(image_bytes(1)).value)
 
     def test_a_flat_frame_has_no_usable_fingerprint(self) -> None:
         assert Fingerprint.of(flat_bytes()).is_degenerate
@@ -63,14 +68,17 @@ class TestVerdict:
         assert reported == {Verdict.CONFIRMED, Verdict.LIKELY}
 
 
+MESSAGE = r"^a match needs an image url we can GET, or it can never be verified$"
+
+
 class TestMatch:
     def test_a_match_we_could_never_fetch_cannot_be_built(self) -> None:
-        with pytest.raises(ValueError, match="never be verified"):
+        with pytest.raises(ValueError, match=MESSAGE):
             Match(kind=MatchKind.FULL, image_url="")
 
     def test_a_match_we_could_never_request_cannot_be_built(self) -> None:
         """Google answers with `x-raw-image://` for images inside cached documents."""
-        with pytest.raises(ValueError, match="GET"):
+        with pytest.raises(ValueError, match=MESSAGE):
             Match(MatchKind.FULL, "x-raw-image:///b7a2d7e75d25d886")
 
     def test_domain_strips_www_and_lowercases(self) -> None:
@@ -137,3 +145,10 @@ class TestGrouping:
 
     def test_nothing_in_nothing_out(self) -> None:
         assert group_by_similarity([]) == {}
+
+    def test_a_photo_exactly_at_the_threshold_still_joins(self) -> None:
+        near = Fingerprint("000000000000000f")
+        prints = [(1, Fingerprint("0000000000000000")), (2, near)]
+
+        assert group_by_similarity(prints, threshold=4) == {1: 1, 2: 1}
+        assert group_by_similarity(prints, threshold=3) == {1: 1, 2: 2}

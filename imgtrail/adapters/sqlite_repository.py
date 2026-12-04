@@ -20,7 +20,21 @@ from imgtrail.domain import (
     Verdict,
 )
 
-SCHEMA = """
+SEARCHES = """CREATE TABLE IF NOT EXISTS searches (
+    group_id INTEGER NOT NULL,
+    engine   TEXT NOT NULL,
+    done_at  TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (group_id, engine)
+);"""
+
+RESPONSES = """CREATE TABLE IF NOT EXISTS responses (
+    group_id INTEGER NOT NULL,
+    engine   TEXT NOT NULL,
+    payload  TEXT NOT NULL,
+    PRIMARY KEY (group_id, engine)
+);"""
+
+SCHEMA = f"""
 PRAGMA journal_mode = WAL;
 
 CREATE TABLE IF NOT EXISTS photos (
@@ -31,19 +45,9 @@ CREATE TABLE IF NOT EXISTS photos (
 );
 CREATE INDEX IF NOT EXISTS photos_group ON photos(group_id);
 
-CREATE TABLE IF NOT EXISTS searches (
-    group_id INTEGER NOT NULL,
-    engine   TEXT NOT NULL,
-    done_at  TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    PRIMARY KEY (group_id, engine)
-);
+{SEARCHES}
 
-CREATE TABLE IF NOT EXISTS responses (
-    group_id INTEGER NOT NULL,
-    engine   TEXT NOT NULL,
-    payload  TEXT NOT NULL,
-    PRIMARY KEY (group_id, engine)
-);
+{RESPONSES}
 
 CREATE TABLE IF NOT EXISTS matches (
     id        INTEGER PRIMARY KEY,
@@ -105,9 +109,9 @@ class SqliteRepository:
         A second engine would have overwritten the first one's record and its archived
         answer. Rebuilt keyed by (photo, engine); the rows already there keep their engine
         name, so nothing is lost and nothing is searched twice."""
-        for table, columns in (
-            ("searches", "group_id, engine, done_at"),
-            ("responses", "group_id, engine, payload"),
+        for table, fresh, columns in (
+            ("searches", SEARCHES, "group_id, engine, done_at"),
+            ("responses", RESPONSES, "group_id, engine, payload"),
         ):
             keyed = [
                 row["name"]
@@ -118,8 +122,6 @@ class SqliteRepository:
             ]
             if keyed == ["group_id", "engine"]:
                 continue
-            fresh = SCHEMA[SCHEMA.index(f"CREATE TABLE IF NOT EXISTS {table} (") :]
-            fresh = fresh[: fresh.index(");") + 2]
             self._conn.executescript(
                 f"ALTER TABLE {table} RENAME TO {table}_old;\n"
                 f"{fresh}\n"
@@ -249,7 +251,7 @@ class SqliteRepository:
         row = self._conn.execute(
             f"""SELECT COUNT(*) AS n FROM searches
                 WHERE strftime('%Y-%m', done_at) = strftime('%Y-%m', 'now') {clause}""",
-            {"engine": engine} if engine else {},
+            {"engine": engine},
         ).fetchone()
         return int(row["n"])
 

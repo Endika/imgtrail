@@ -18,7 +18,7 @@ from typing import Any
 import httpx
 from PIL import Image
 
-from imgtrail.domain import Match, MatchKind, SearchAnswer, is_fetchable
+from imgtrail.domain import Match, MatchKind, SearchAnswer, estimated_cost, is_fetchable
 
 UPLOAD_ENDPOINT = "https://serpapi.com/image"
 SEARCH_ENDPOINT = "https://serpapi.com/search"
@@ -97,8 +97,7 @@ class LensSearchEngine:
         self._client.close()
 
     def estimated_cost(self, units: int, already_used: int = 0) -> float:
-        billable = max(0, units + already_used - FREE_UNITS_PER_MONTH)
-        return round(billable * PRICE_PER_1K / 1000, 2)
+        return estimated_cost(units, already_used, FREE_UNITS_PER_MONTH, PRICE_PER_1K)
 
     def parse(self, payload: str) -> SearchAnswer:
         return SearchAnswer(

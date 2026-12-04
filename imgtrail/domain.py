@@ -46,7 +46,9 @@ class Fingerprint:
     @classmethod
     def of(cls, image: bytes) -> Fingerprint:
         with Image.open(io.BytesIO(image)) as opened:
-            return cls(str(imagehash.phash(opened.convert("RGB"), hash_size=8)))
+            # phash greyscales the picture itself, so the mode it is handed never changes the hash.
+            rgb = opened.convert("RGB")  # pragma: no mutate
+            return cls(str(imagehash.phash(rgb)))
 
     def distance_to(self, other: Fingerprint) -> int:
         return int(imagehash.hex_to_hash(self.value) - imagehash.hex_to_hash(other.value))
@@ -90,6 +92,12 @@ def verdict_for(distance: int) -> Verdict:
     if distance <= LIKELY_DISTANCE:
         return Verdict.LIKELY
     return Verdict.REJECTED
+
+
+def estimated_cost(units: int, already_used: int, free_units: int, price_per_1k: float) -> float:
+    """What a run of searches costs once the month's free tier is used up."""
+    billable = max(0, units + already_used - free_units)
+    return round(billable * price_per_1k / 1000, 2)
 
 
 @dataclass(frozen=True, slots=True)
