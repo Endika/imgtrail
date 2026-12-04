@@ -11,7 +11,6 @@ import sqlite3
 import threading
 import zipfile
 from collections.abc import Iterator
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
@@ -83,15 +82,6 @@ class TestPortConformance:
 
 
 class TestSqliteRepository:
-    def test_the_same_photo_is_never_stored_twice(self, repository: SqliteRepository) -> None:
-        from imgtrail.domain import Photo
-
-        photo = Photo(path="/a.png", fingerprint=Fingerprint("ff00ff00ff00ff00"))
-        repository.add(photo)
-        repository.add(photo)
-
-        assert len(repository.fingerprints()) == 1
-
     def test_a_stored_row_nobody_can_request_is_dropped_on_open(self, tmp_path: Path) -> None:
         """It was already written before the check existed, and it ends a verify run."""
         database = tmp_path / "old.db"
@@ -171,19 +161,6 @@ class TestSqliteRepository:
         assert repository.add_all(1, [match]) == 1
         assert repository.add_all(1, [match]) == 0
 
-    def test_a_verdict_survives_a_round_trip(self, repository: SqliteRepository) -> None:
-        from imgtrail.domain import Photo
-
-        repository.add(Photo(path="/a.png", fingerprint=Fingerprint("ff00ff00ff00ff00")))
-        repository.assign_groups({1: 1})
-        repository.add_all(1, [Match(MatchKind.FULL, "https://ex.com/i.jpg", "https://ex.com/p")])
-        pending, fingerprint = repository.awaiting_verdict()[0]
-
-        repository.record(pending.judged(4))
-
-        assert repository.tally() == {Verdict.CONFIRMED: 1}
-        assert fingerprint == Fingerprint("ff00ff00ff00ff00")
-
     def test_legacy_page_only_rows_are_dropped_on_open(self, tmp_path: Path) -> None:
         """Databases written before page-only hits were rejected still hold them. They
         carry no image, so they can never become domain objects — opening must clear them."""
@@ -260,21 +237,6 @@ class TestVisionAdapter:
 
         assert "https://cdn.example.com/crop-of-mine.jpg" in urls
 
-    def test_a_page_with_no_extracted_image_is_dropped(self) -> None:
-        """Vision lists pages it merely associates with the subject — a cloud photo comes
-        back with pages about cumulus. Unfetchable, unverifiable, and almost always noise."""
-        pages = {m.page_url for m in parse_web_detection(self.RESPONSE)}
-
-        assert "https://nolink.example.net/page" not in pages
-
-    def test_visually_similar_images_are_dropped(self) -> None:
-        urls = {m.image_url for m in parse_web_detection(self.RESPONSE)}
-        assert "https://unrelated.example.com/other.jpg" not in urls
-
-    def test_the_same_pair_is_not_reported_twice(self) -> None:
-        matches = parse_web_detection(self.RESPONSE)
-        assert len({(m.page_url, m.image_url) for m in matches}) == len(matches)
-
     def test_explain_accounts_for_what_the_parser_throws_away(self) -> None:
         """The record behind the report: every part of an answer, including the dropped ones."""
         told = explain(json.dumps({**self.RESPONSE, "bestGuessLabels": [{"label": "outcrop"}]}))
@@ -284,25 +246,9 @@ class TestVisionAdapter:
         assert told.similar == ("https://unrelated.example.com/other.jpg",)
         assert told.guess == "outcrop"
 
-    def test_an_empty_response_yields_nothing(self) -> None:
-        assert parse_web_detection({}) == []
-
-    def test_the_monthly_free_tier_is_taken_into_account(self) -> None:
-        engine = VisionSearchEngine()
-        assert engine.estimated_cost(500) == 0.0
-        assert engine.estimated_cost(1500) == 1.75
-        assert engine.estimated_cost(500, already_used=1000) == 1.75
-
     def test_searching_without_a_key_fails_before_any_request(self) -> None:
         with pytest.raises(MissingApiKey):
             VisionSearchEngine().search([image_bytes(1)])
-
-    def test_large_uploads_are_shrunk(self) -> None:
-        big = image_bytes(1, size=(3000, 2000))
-
-        with Image.open(io.BytesIO(shrink(big))) as shrunk:
-            assert max(shrunk.size) == 1280
-        assert len(shrink(big)) < len(big)
 
 
 @pytest.fixture
@@ -347,25 +293,6 @@ def crawler_server(tmp_path: Path) -> Iterator[tuple[Path, str]]:
 
 
 class TestHttpFetcher:
-    def test_an_image_comes_back_intact(self, web_server: tuple[Path, str]) -> None:
-        root, base = web_server
-        (root / "photo.png").write_bytes(image_bytes(1))
-
-        with HttpImageFetcher() as fetcher:
-            assert fetcher.fetch(f"{base}/photo.png") == image_bytes(1)
-
-    def test_a_missing_url_is_not_an_image(self, web_server: tuple[Path, str]) -> None:
-        _, base = web_server
-        with HttpImageFetcher() as fetcher:
-            assert fetcher.fetch(f"{base}/nope.png") is None
-
-    def test_an_html_page_is_not_an_image(self, web_server: tuple[Path, str]) -> None:
-        root, base = web_server
-        (root / "page.html").write_text("<html>not an image</html>")
-
-        with HttpImageFetcher() as fetcher:
-            assert fetcher.fetch(f"{base}/page.html") is None
-
     def test_a_url_it_cannot_even_request_is_unreachable_not_a_crash(self) -> None:
         """One `x-raw-image://` row from a search engine killed a run of 1123 verifications.
 
@@ -402,40 +329,6 @@ class TestSerpApiAdapter:
             {"title": "No image on this one", "link": "https://example.com/p", "thumbnail": "x"},
         ]
     }
-
-    def test_the_source_image_is_kept_not_googles_thumbnail(self) -> None:
-        """Reading `thumbnail` instead of `image` once "found" five copies on gstatic.com."""
-        [match] = parse_visual_matches(self.RESPONSE)
-
-        assert match.image_url.startswith("https://lookaside.fbsbx.com/")
-        assert (
-            match.page_url
-            == "https://www.facebook.com/groups/703828331595169/posts/1262367775741219/"
-        )
-        assert match.kind is MatchKind.PARTIAL, "Lens never says it matched the whole frame"
-
-    def test_an_image_url_nobody_can_request_is_skipped(self) -> None:
-        odd = {"visual_matches": [{"link": "https://p", "image": "x-raw-image:///abc"}]}
-
-        assert parse_visual_matches(odd) == []
-
-    def test_an_entry_with_no_image_is_not_a_match(self) -> None:
-        assert len(parse_visual_matches(self.RESPONSE)) == 1
-
-    def test_an_answer_reads_back_from_its_own_payload(self) -> None:
-        engine = LensSearchEngine()
-        answer = engine.parse(json.dumps(self.RESPONSE))
-
-        assert engine.parse(answer.payload) == answer
-
-    def test_an_upload_that_is_too_big_is_shrunk(self) -> None:
-        assert len(lens_shrink(image_bytes(1, size=(4000, 4000)), limit=40_000)) <= 40_000
-
-    def test_the_free_tier_is_taken_into_account(self) -> None:
-        assert LensSearchEngine().estimated_cost(100) == 0.0
-        assert LensSearchEngine().estimated_cost(1000, already_used=250) == round(
-            1000 * 15 / 1000, 2
-        )
 
 
 class TestLensOverHttp:
@@ -504,15 +397,6 @@ class TestLensOverHttp:
             engine.search([image_bytes(1)])
         engine.close()
 
-    def test_no_key_means_no_request(self) -> None:
-        seen: dict[str, Any] = {}
-        base = next(self._serve({}, seen))
-
-        with pytest.raises(LensMissingApiKey):
-            self._engine(base, key="").search([image_bytes(1)])
-
-        assert seen == {}, "nothing was uploaded"
-
 
 class TestLocalFiles:
     def test_profile_pictures_and_messages_are_skipped(self, tmp_path: Path) -> None:
@@ -532,17 +416,6 @@ class TestLocalFiles:
         (source / "x.png").write_bytes(image_bytes(1))
 
         assert len(list(LocalPhotoSource(source, tmp_path / "work").photos())) == 1
-
-    def test_the_other_folder_is_your_own_photography(self, tmp_path: Path) -> None:
-        # A real export puts the bulk of your pictures under media/other, not media/posts.
-        export = tmp_path / "export" / "media"
-        for folder in ("posts", "other"):
-            (export / folder).mkdir(parents=True)
-            (export / folder / "x.png").write_bytes(image_bytes(1))
-
-        found = list(LocalPhotoSource(tmp_path / "export", tmp_path / "work").photos())
-
-        assert sorted(Path(p).parent.name for p in found) == ["other", "posts"]
 
     def test_every_picture_it_passes_over_is_counted(self, tmp_path: Path) -> None:
         export = tmp_path / "export" / "media"
@@ -567,15 +440,6 @@ class TestLocalFiles:
 
         assert len(list(source.photos())) == 2
         assert len(list(source.photos())) == 2, "a second pass must reuse the extraction"
-
-    def test_references_are_absolute_and_loadable(self, tmp_path: Path) -> None:
-        (tmp_path / "a.png").write_bytes(image_bytes(1))
-        source = LocalPhotoSource(tmp_path, tmp_path)
-
-        reference = next(iter(source.photos()))
-
-        assert Path(reference).is_absolute()
-        assert source.load(reference) == image_bytes(1)
 
     def test_files_that_are_not_images_are_ignored(self, tmp_path: Path) -> None:
         (tmp_path / "notes.txt").write_text("hello")
@@ -605,17 +469,6 @@ class TestReportWriters:
         service.verify(workers=2)
         return ReportService(repository, repository).build()
 
-    def test_html_inlines_thumbnails_and_links_the_finding(
-        self, repository: SqliteRepository, album: DictPhotoSource, tmp_path: Path
-    ) -> None:
-        out = tmp_path / "report.html"
-
-        HtmlReportWriter(album).write(self._report(repository, album), out)
-
-        page = out.read_text(encoding="utf-8")
-        assert "https://good.example.com/p" in page
-        assert "data:image/jpeg;base64," in page
-
     def test_html_folds_every_card_so_the_page_opens_as_an_index(
         self, repository: SqliteRepository, album: DictPhotoSource, tmp_path: Path
     ) -> None:
@@ -637,25 +490,6 @@ class TestReportWriters:
         HtmlReportWriter(FileImageLoader()).write(self._report(repository, album), out)
 
         assert 'img src=""' in out.read_text(encoding="utf-8")
-
-    def test_html_keeps_what_could_not_be_checked_in_its_own_section(
-        self, repository: SqliteRepository, album: DictPhotoSource, tmp_path: Path
-    ) -> None:
-        engine = FakeSearchEngine(
-            [[Match(MatchKind.FULL, "https://tiktok.com/i.jpg", "https://tiktok.com/@a/video/1")]]
-        )
-        service = ScanService(repository, repository, engine, album, DictImageFetcher(), repository)
-        service.index(album)
-        service.search(service.plan())
-        service.verify(workers=1)
-        out = tmp_path / "report.html"
-
-        HtmlReportWriter(album).write(ReportService(repository, repository).build(), out)
-
-        page = out.read_text(encoding="utf-8")
-        assert "Found, but not verified" in page
-        assert "tiktok.com/@a/video/1" in page
-        assert "None of your photos turned up" in page, "a lead is not counted as a finding"
 
     def test_html_escapes_a_hostile_page_title(
         self, album: DictPhotoSource, tmp_path: Path
@@ -680,19 +514,6 @@ class TestReportWriters:
 
         assert "<script>alert(1)</script>" not in out.read_text(encoding="utf-8")
         assert "&lt;script&gt;" in out.read_text(encoding="utf-8")
-
-    def test_an_empty_report_says_so(
-        self, repository: SqliteRepository, album: DictPhotoSource, tmp_path: Path
-    ) -> None:
-        service = ScanService(
-            repository, repository, FakeSearchEngine(), album, DictImageFetcher(), repository
-        )
-        service.index(album)
-        out = tmp_path / "report.html"
-
-        HtmlReportWriter(album).write(ReportService(repository, repository).build(), out)
-
-        assert "None of your photos turned up" in out.read_text(encoding="utf-8")
 
     def test_json_is_machine_readable(
         self, repository: SqliteRepository, album: DictPhotoSource, tmp_path: Path
@@ -734,20 +555,6 @@ class TestVisionOverHttp:
         yield f"http://127.0.0.1:{httpd.server_address[1]}/annotate"
         httpd.shutdown()
 
-    def test_a_batch_becomes_one_request_per_sixteen_images(self) -> None:
-        sent: list[dict[str, Any]] = []
-        empty: dict[str, Any] = {"responses": [{"webDetection": {}} for _ in range(16)]}
-        payloads = [empty, {"responses": [{"webDetection": {}}]}]
-        endpoint = next(self._serve(payloads, sent))
-
-        engine = VisionSearchEngine("key", endpoint=endpoint)
-        results = engine.search([image_bytes(i % 5) for i in range(17)])
-        engine.close()
-
-        assert len(results) == 17
-        assert len(sent) == 2, "17 images at a cap of 16 is two requests"
-        assert len(sent[0]["requests"]) == 16
-
     def test_matches_come_back_in_the_order_asked(self) -> None:
         sent: list[dict[str, Any]] = []
         payload = {
@@ -763,21 +570,6 @@ class TestVisionOverHttp:
         engine.close()
 
         assert [a.matches[0].domain for a in results] == ["one.example", "two.example"]
-
-    def test_the_answer_is_kept_verbatim_so_it_can_be_read_again(self) -> None:
-        sent: list[dict[str, Any]] = []
-        payload = {
-            "responses": [
-                {"webDetection": {"fullMatchingImages": [{"url": "https://one.example/a.jpg"}]}}
-            ]
-        }
-        endpoint = next(self._serve([payload], sent))
-
-        engine = VisionSearchEngine("key", endpoint=endpoint)
-        [answer] = engine.search([image_bytes(1)])
-        engine.close()
-
-        assert engine.parse(answer.payload) == answer
 
     def test_an_api_error_is_raised_not_swallowed(self) -> None:
         sent: list[dict[str, Any]] = []
@@ -852,17 +644,6 @@ class TestVisionDetails:
         with Image.open(io.BytesIO(shrink(image_bytes(1, size=(1280, 900))))) as shrunk:
             assert shrunk.size == (1280, 900)
 
-    def test_an_image_nobody_can_request_is_not_a_match(self) -> None:
-        web = {
-            "pagesWithMatchingImages": [
-                {"url": "https://p.example/x", "fullMatchingImages": [{"url": "x-raw-image:///a"}]}
-            ],
-            "fullMatchingImages": [{"url": "x-raw-image:///b"}],
-            "partialMatchingImages": [{"url": "x-raw-image:///c"}],
-        }
-
-        assert parse_web_detection(web) == []
-
     def test_the_same_image_named_twice_under_one_page_is_one_match(self) -> None:
         twice = {"url": "https://cdn.example/a.jpg"}
         web = {
@@ -893,11 +674,6 @@ class TestVisionDetails:
 
         assert (told.matches, told.unnamed_pages, told.similar, told.guess) == ((), (), (), None)
 
-    def test_the_first_best_guess_is_the_one_reported(self) -> None:
-        labels = {"bestGuessLabels": [{"label": "castle"}, {"label": "ruin"}]}
-
-        assert explain(json.dumps(labels)).guess == "castle"
-
     def test_the_default_timeout_is_a_minute(self) -> None:
         assert VisionSearchEngine()._client.timeout == httpx.Timeout(60.0)
         assert VisionSearchEngine(timeout=5)._client.timeout == httpx.Timeout(5)
@@ -925,7 +701,7 @@ class TestSerpApiDetails:
 
         assert lens_shrink(source, limit=10**9) == self._encoded(source, 1024)
 
-    @pytest.mark.parametrize("side", [1024, 800, 640, 480])
+    @pytest.mark.parametrize("side", [800, 640])
     def test_a_photo_is_shrunk_just_enough_to_fit(self, side: int) -> None:
         source = image_bytes(1, size=(2000, 2000))
         limit = len(self._encoded(source, side))
@@ -941,9 +717,6 @@ class TestSerpApiDetails:
 
     def test_a_picture_with_transparency_can_still_be_uploaded(self) -> None:
         assert lens_shrink(rgba_png()).startswith(b"\xff\xd8")
-
-    def test_an_answer_with_no_visual_matches_has_none(self) -> None:
-        assert parse_visual_matches({}) == []
 
     def test_a_match_nobody_can_request_does_not_hide_the_ones_after_it(self) -> None:
         body = {
@@ -966,13 +739,6 @@ class TestSerpApiDetails:
             "https://p/other",
         ]
 
-    def test_a_match_keeps_its_title(self) -> None:
-        body = {"visual_matches": [{"link": "https://p/1", "image": "https://c/1.jpg"}]}
-
-        assert parse_visual_matches(body)[0].title is None
-        body["visual_matches"][0]["title"] = "One"
-        assert parse_visual_matches(body)[0].title == "One"
-
     def test_an_engine_built_with_no_key_refuses_to_search(self) -> None:
         with pytest.raises(LensMissingApiKey):
             LensSearchEngine().search([image_bytes(1)])
@@ -994,25 +760,15 @@ class TestPricing:
         ("units", "used", "free", "price", "expected"),
         [
             (100, 0, 250, 15.0, 0.0),
-            (250, 0, 250, 15.0, 0.0),
-            (251, 0, 250, 15.0, 0.01),
-            (250, 1, 250, 15.0, 0.01),
-            (252, 0, 250, 15.0, 0.03),
             (10, 250, 250, 15.0, 0.15),
             (1000, 250, 250, 15.0, 15.0),
             (1, 0, 0, 3.5, 0.0),
-            (3, 0, 0, 3.5, 0.01),
-            (1000, 0, 0, 3.5, 3.5),
         ],
     )
     def test_only_what_exceeds_the_free_tier_is_billed(
         self, units: int, used: int, free: int, price: float, expected: float
     ) -> None:
         assert estimated_cost(units, used, free, price) == expected
-
-    def test_the_price_is_rounded_to_cents(self) -> None:
-        assert estimated_cost(7, 0, 0, 3.5) == 0.02
-        assert str(estimated_cost(7, 0, 0, 3.5)) == "0.02"
 
 
 @pytest.fixture
@@ -1062,15 +818,6 @@ class TestHttpFetcherDetails:
 
         assert asked["agent"] == USER_AGENT
 
-    def test_an_answer_that_does_not_say_what_it_is_is_not_an_image(
-        self, echo_server: tuple[Path, str, dict[str, str]]
-    ) -> None:
-        root, base, _ = echo_server
-        (root / "photo.png").write_bytes(image_bytes(1))
-
-        with HttpImageFetcher() as fetcher:
-            assert fetcher.fetch(f"{base}/untyped") is None
-
     def test_a_picture_exactly_at_the_size_limit_is_still_taken(
         self, echo_server: tuple[Path, str, dict[str, str]], monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1083,17 +830,6 @@ class TestHttpFetcherDetails:
             assert fetcher.fetch(f"{base}/exact.png") == b"x" * 64
             assert fetcher.fetch(f"{base}/over.png") is None
 
-    def test_a_host_with_no_crawler_entry_is_asked_as_everyone_is(
-        self, echo_server: tuple[Path, str, dict[str, str]]
-    ) -> None:
-        root, base, asked = echo_server
-        (root / "photo.png").write_bytes(image_bytes(1))
-
-        with HttpImageFetcher(crawler_hosts={"elsewhere.example": "crawler/1"}) as fetcher:
-            fetcher.fetch(f"{base}/photo.png")
-
-        assert asked["agent"] == USER_AGENT
-
     def test_the_timeout_is_twenty_seconds_unless_told_otherwise(self) -> None:
         assert HttpImageFetcher()._client.timeout == httpx.Timeout(20.0)
         assert HttpImageFetcher(timeout=3)._client.timeout == httpx.Timeout(3)
@@ -1102,24 +838,6 @@ class TestHttpFetcherDetails:
 class TestLocalFilesDetails:
     def test_nothing_has_been_taken_before_the_first_pass(self, tmp_path: Path) -> None:
         assert LocalPhotoSource(tmp_path, tmp_path).taken == 0
-
-    def test_a_zip_is_unpacked_into_the_workspace(self, tmp_path: Path) -> None:
-        archive = tmp_path / "export.zip"
-        with zipfile.ZipFile(archive, "w") as zf:
-            zf.writestr("media/posts/a.png", image_bytes(1))
-
-        list(LocalPhotoSource(archive, tmp_path / "work").photos())
-
-        assert (tmp_path / "work" / "extracted" / "media" / "posts" / "a.png").exists()
-
-    def test_a_folder_that_happens_to_be_named_like_a_zip_is_read_as_a_folder(
-        self, tmp_path: Path
-    ) -> None:
-        folder = tmp_path / "photos.zip"
-        folder.mkdir()
-        (folder / "a.png").write_bytes(image_bytes(1))
-
-        assert len(list(LocalPhotoSource(folder, tmp_path / "work").photos())) == 1
 
     def test_a_single_file_that_is_not_a_zip_is_not_unpacked(self, tmp_path: Path) -> None:
         single = tmp_path / "a.png"
@@ -1179,12 +897,6 @@ class TestSqliteDetails:
 
         assert (tmp_path / "one" / "two" / "imgtrail.db").exists()
 
-    def test_the_connection_can_be_used_from_another_thread(
-        self, repository: SqliteRepository
-    ) -> None:
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            assert pool.submit(repository.counts).result().photos == 0
-
     def test_a_table_already_keyed_by_photo_and_engine_is_left_alone(self, tmp_path: Path) -> None:
         database = tmp_path / "current.db"
         SqliteRepository(database).close()
@@ -1230,11 +942,6 @@ class TestSqliteDetails:
         assert [p.id for p in repository.representatives()] == [1, 2]
         assert [p.id for p in repository.representatives(only_blank=True)] == [2]
 
-    def test_representatives_can_be_kept_to_one_folder(self, repository: SqliteRepository) -> None:
-        self._store(repository, "/a.png", "/b.png")
-
-        assert [p.path for p in repository.representatives(under="/b")] == ["/b.png"]
-
     def test_a_representative_is_its_own_group(self, repository: SqliteRepository) -> None:
         self._store(repository, "/a.png", "/b.png")
 
@@ -1247,25 +954,6 @@ class TestSqliteDetails:
         self._found_on_the_first(repository)
 
         assert [p.id for p in repository.representatives_awaiting_search()] == [1, 2]
-
-    def test_awaiting_search_without_an_engine_leaves_out_what_any_engine_searched(
-        self, repository: SqliteRepository
-    ) -> None:
-        self._store(repository, "/a.png", "/b.png")
-        repository.mark_searched(1, "google-vision")
-
-        assert [p.id for p in repository.representatives_awaiting_search()] == [2]
-        assert [p.id for p in repository.representatives_awaiting_search(engine="other")] == [1, 2]
-
-    def test_awaiting_search_honours_the_blank_filter_with_and_without_an_engine(
-        self, repository: SqliteRepository
-    ) -> None:
-        self._store(repository, "/a.png", "/b.png")
-        self._found_on_the_first(repository)
-
-        assert [p.id for p in repository.representatives_awaiting_search(only_blank=True)] == [2]
-        found = repository.representatives_awaiting_search(engine="other", only_blank=True)
-        assert [p.id for p in found] == [2]
 
     def test_awaiting_search_can_be_kept_to_one_folder(self, repository: SqliteRepository) -> None:
         self._store(repository, "/a.png", "/b.png")

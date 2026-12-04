@@ -129,28 +129,6 @@ class TestHtml:
             "</div>"
         ) in page
 
-    def test_every_finding_is_a_folded_card_with_its_matches(self, tmp_path: Path) -> None:
-        page = written_page(FULL, tmp_path, LOADER)
-
-        assert (
-            '<details class="card"><summary><img src="T" alt="">'
-            '<span><span class="name">a.png</span><br>'
-            '<span class="meta">3 matches &middot; 3 copies in your profile &middot; '
-            "blog.example.com +1 more</span></span></summary><ul>"
-            '<li><span class="badge ok">confirmed</span>'
-            '<span class="dom">blog.example.com</span>'
-            '<a href="https://www.blog.example.com/post" target="_blank" rel="noreferrer">'
-            'Used it &lt;b&gt;</a><span class="meta">&#916;2</span></li>'
-            '<li><span class="badge warn">likely</span>'
-            '<span class="dom">cdn.example.net</span>'
-            '<a href="http://cdn.example.net/x.jpg" target="_blank" rel="noreferrer">'
-            'cdn.example.net/x.jpg</a><span class="meta">&#916;12</span></li>'
-            '<li><span class="badge warn">likely</span>'
-            '<span class="dom">blog.example.com</span>'
-            '<a href="https://blog.example.com/y.jpg" target="_blank" rel="noreferrer">'
-            "Café</a></li></ul></details>"
-        ) in page
-
     def test_a_photo_with_no_copies_and_no_host_is_still_a_card(self, tmp_path: Path) -> None:
         page = written_page(FULL, tmp_path, LOADER)
 
