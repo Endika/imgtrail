@@ -42,7 +42,8 @@ class HttpImageFetcher:
 
     def fetch(self, url: str) -> bytes | None:
         """None whenever the URL does not yield an image we can compare."""
-        host = (urlparse(url).hostname or "").lower()
+        # No host never matches a crawler entry, whatever stands in for it.
+        host = urlparse(url).hostname or ""  # pragma: no mutate
         crawler = self._crawler_hosts.get(host)
         try:
             response = self._client.get(url, headers={"User-Agent": crawler} if crawler else None)
@@ -53,7 +54,9 @@ class HttpImageFetcher:
             # a search engine ended a run of 1123 verifications that way. A candidate we
             # cannot even ask for is a candidate we cannot check — nothing more than that.
             return None
-        if not response.headers.get("content-type", "").startswith("image/"):
+        # Any placeholder that is not "image/..." reads the same as a missing header.
+        content_type = response.headers.get("content-type", "")  # pragma: no mutate
+        if not content_type.startswith("image/"):
             return None
         if len(response.content) > MAX_BYTES:
             return None

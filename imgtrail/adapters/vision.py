@@ -16,7 +16,7 @@ from typing import Any
 import httpx
 from PIL import Image
 
-from imgtrail.domain import Match, MatchKind, SearchAnswer, is_fetchable
+from imgtrail.domain import Match, MatchKind, SearchAnswer, estimated_cost, is_fetchable
 
 ENDPOINT = "https://vision.googleapis.com/v1/images:annotate"
 PRICE_PER_1K = 3.50
@@ -28,8 +28,7 @@ def shrink(image: bytes, max_side: int = MAX_UPLOAD_SIDE) -> bytes:
     """Vision downscales server-side anyway; doing it here keeps a batch of 16 small."""
     with Image.open(io.BytesIO(image)) as opened:
         converted = opened.convert("RGB")
-        if max(converted.size) > max_side:
-            converted.thumbnail((max_side, max_side))
+        converted.thumbnail((max_side, max_side))
         buffer = io.BytesIO()
         converted.save(buffer, format="JPEG", quality=88)
         return buffer.getvalue()
@@ -132,8 +131,7 @@ class VisionSearchEngine:
         self._client.close()
 
     def estimated_cost(self, units: int, already_used: int = 0) -> float:
-        billable = max(0, units + already_used - FREE_UNITS_PER_MONTH)
-        return round(billable * PRICE_PER_1K / 1000, 2)
+        return estimated_cost(units, already_used, FREE_UNITS_PER_MONTH, PRICE_PER_1K)
 
     def parse(self, payload: str) -> SearchAnswer:
         web = json.loads(payload)

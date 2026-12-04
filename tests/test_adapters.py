@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import functools
 import http.server
 import io
@@ -10,6 +11,7 @@ import sqlite3
 import threading
 import zipfile
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
@@ -18,8 +20,9 @@ import httpx
 import pytest
 from PIL import Image
 
+from imgtrail.adapters import http_fetcher
 from imgtrail.adapters.html_report import HtmlReportWriter, JsonReportWriter
-from imgtrail.adapters.http_fetcher import HttpImageFetcher
+from imgtrail.adapters.http_fetcher import USER_AGENT, HttpImageFetcher
 from imgtrail.adapters.local_files import FileImageLoader, LocalPhotoSource
 from imgtrail.adapters.serpapi import LensSearchEngine, parse_visual_matches
 from imgtrail.adapters.serpapi import MissingApiKey as LensMissingApiKey
@@ -32,7 +35,16 @@ from imgtrail.adapters.vision import (
     parse_web_detection,
     shrink,
 )
-from imgtrail.domain import Fingerprint, Match, MatchKind, Report, Verdict
+from imgtrail.domain import (
+    Fingerprint,
+    Lead,
+    Match,
+    MatchKind,
+    Photo,
+    Report,
+    Verdict,
+    estimated_cost,
+)
 from imgtrail.ports import (
     ImageFetcher,
     ImageLoader,
@@ -45,6 +57,12 @@ from imgtrail.ports import (
 from imgtrail.services import ReportService, ScanService
 
 from .conftest import DictImageFetcher, DictPhotoSource, FakeSearchEngine, image_bytes
+
+
+def rgba_png() -> bytes:
+    buffer = io.BytesIO()
+    Image.new("RGBA", (40, 40), (10, 200, 30, 128)).save(buffer, format="PNG")
+    return buffer.getvalue()
 
 
 class TestPortConformance:
@@ -429,6 +447,7 @@ class TestLensOverHttp:
             def do_POST(self) -> None:
                 seen["uploaded"] = self.rfile.read(int(self.headers["Content-Length"]))
                 seen["upload_type"] = self.headers["Content-Type"]
+                seen["upload_query"] = parse_qs(urlsplit(self.path).query)
                 self._answer({"image_id": "an-image-id"})
 
             def do_GET(self) -> None:
@@ -466,6 +485,10 @@ class TestLensOverHttp:
 
         assert seen["upload_type"].startswith("multipart/form-data")
         assert b"\xff\xd8\xff" in seen["uploaded"], "the JPEG itself went up"
+        assert seen["upload_query"] == {"api_key": ["key"]}
+        assert b'name="image"; filename="photo.jpg"' in seen["uploaded"]
+        assert b"Content-Type: image/jpeg" in seen["uploaded"]
+        assert seen["query"]["api_key"] == ["key"]
         assert seen["query"]["image_id"] == ["an-image-id"]
         assert seen["query"]["engine"] == ["google_lens"]
         assert [m.image_url for m in answer.matches] == [
@@ -687,11 +710,17 @@ class TestVisionOverHttp:
     """The request/response path against a real server speaking Vision's JSON."""
 
     @staticmethod
-    def _serve(payloads: list[dict[str, Any]], recorder: list[dict[str, Any]]) -> Iterator[str]:
+    def _serve(
+        payloads: list[dict[str, Any]],
+        recorder: list[dict[str, Any]],
+        queries: list[dict[str, list[str]]] | None = None,
+    ) -> Iterator[str]:
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_POST(self) -> None:
                 body = self.rfile.read(int(self.headers["Content-Length"]))
                 recorder.append(json.loads(body))
+                if queries is not None:
+                    queries.append(parse_qs(urlsplit(self.path).query))
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
@@ -759,3 +788,515 @@ class TestVisionOverHttp:
         with pytest.raises(RuntimeError, match="API key not valid"):
             engine.search([image_bytes(1)])
         engine.close()
+
+    def test_the_request_carries_the_key_and_asks_for_web_detection(self) -> None:
+        sent: list[dict[str, Any]] = []
+        queries: list[dict[str, list[str]]] = []
+        endpoint = next(self._serve([{"responses": [{"webDetection": {}}]}], sent, queries))
+
+        engine = VisionSearchEngine("secret", endpoint=endpoint)
+        engine.search([image_bytes(1)])
+        engine.close()
+
+        assert queries == [{"key": ["secret"]}]
+        assert sent == [
+            {
+                "requests": [
+                    {
+                        "image": {"content": base64.b64encode(shrink(image_bytes(1))).decode()},
+                        "features": [{"type": "WEB_DETECTION", "maxResults": 50}],
+                    }
+                ]
+            }
+        ]
+
+    def test_a_response_with_nothing_in_it_yields_no_answers(self) -> None:
+        endpoint = next(self._serve([{}], []))
+
+        engine = VisionSearchEngine("key", endpoint=endpoint)
+
+        assert engine.search([image_bytes(1)]) == []
+        engine.close()
+
+    def test_a_photo_the_engine_found_nothing_for_gets_an_empty_answer(self) -> None:
+        endpoint = next(self._serve([{"responses": [{}]}], []))
+
+        engine = VisionSearchEngine("key", endpoint=endpoint)
+        [answer] = engine.search([image_bytes(1)])
+        engine.close()
+
+        assert (answer.matches, answer.payload) == ((), "{}")
+
+    def test_an_error_with_no_message_still_says_it_is_the_api_that_failed(self) -> None:
+        endpoint = next(self._serve([{"responses": [{"error": {}}]}], []))
+
+        engine = VisionSearchEngine("key", endpoint=endpoint)
+        with pytest.raises(RuntimeError, match=r"^Vision API error$"):
+            engine.search([image_bytes(1)])
+        engine.close()
+
+
+class TestVisionDetails:
+    def test_an_upload_is_a_jpeg_at_quality_88(self) -> None:
+        source = image_bytes(1, size=(600, 600))
+        expected = io.BytesIO()
+        with Image.open(io.BytesIO(source)) as opened:
+            opened.convert("RGB").save(expected, format="JPEG", quality=88)
+
+        assert shrink(source) == expected.getvalue()
+
+    def test_a_picture_with_transparency_can_still_be_uploaded(self) -> None:
+        assert shrink(rgba_png()).startswith(b"\xff\xd8")
+
+    def test_a_picture_as_wide_as_the_limit_keeps_its_size(self) -> None:
+        with Image.open(io.BytesIO(shrink(image_bytes(1, size=(1280, 900))))) as shrunk:
+            assert shrunk.size == (1280, 900)
+
+    def test_an_image_nobody_can_request_is_not_a_match(self) -> None:
+        web = {
+            "pagesWithMatchingImages": [
+                {"url": "https://p.example/x", "fullMatchingImages": [{"url": "x-raw-image:///a"}]}
+            ],
+            "fullMatchingImages": [{"url": "x-raw-image:///b"}],
+            "partialMatchingImages": [{"url": "x-raw-image:///c"}],
+        }
+
+        assert parse_web_detection(web) == []
+
+    def test_the_same_image_named_twice_under_one_page_is_one_match(self) -> None:
+        twice = {"url": "https://cdn.example/a.jpg"}
+        web = {
+            "pagesWithMatchingImages": [
+                {"url": "https://p.example/x", "fullMatchingImages": [twice, twice]}
+            ],
+            "fullMatchingImages": [twice, twice],
+        }
+
+        assert [(m.page_url, m.image_url) for m in parse_web_detection(web)] == [
+            ("https://p.example/x", "https://cdn.example/a.jpg"),
+            (None, "https://cdn.example/a.jpg"),
+        ]
+
+    def test_hosted_copies_with_no_page_keep_the_kind_they_were_listed_under(self) -> None:
+        web = {
+            "fullMatchingImages": [{"url": "https://cdn.example/full.jpg"}],
+            "partialMatchingImages": [{"url": "https://cdn.example/part.jpg"}],
+        }
+
+        assert [(m.kind, m.page_url) for m in parse_web_detection(web)] == [
+            (MatchKind.FULL, None),
+            (MatchKind.PARTIAL, None),
+        ]
+
+    def test_an_answer_that_says_nothing_explains_nothing(self) -> None:
+        told = explain("{}")
+
+        assert (told.matches, told.unnamed_pages, told.similar, told.guess) == ((), (), (), None)
+
+    def test_the_first_best_guess_is_the_one_reported(self) -> None:
+        labels = {"bestGuessLabels": [{"label": "castle"}, {"label": "ruin"}]}
+
+        assert explain(json.dumps(labels)).guess == "castle"
+
+    def test_the_default_timeout_is_a_minute(self) -> None:
+        assert VisionSearchEngine()._client.timeout == httpx.Timeout(60.0)
+        assert VisionSearchEngine(timeout=5)._client.timeout == httpx.Timeout(5)
+
+    def test_prices_are_those_of_the_google_tier(self) -> None:
+        engine = VisionSearchEngine()
+
+        assert engine.estimated_cost(2000) == 3.5
+        assert engine.estimated_cost(1001) == 0.0
+        assert engine.estimated_cost(500, already_used=1002) == 1.76
+
+
+class TestSerpApiDetails:
+    @staticmethod
+    def _encoded(source: bytes, side: int) -> bytes:
+        buffer = io.BytesIO()
+        with Image.open(io.BytesIO(source)) as opened:
+            small = opened.convert("RGB")
+            small.thumbnail((side, side))
+            small.save(buffer, format="JPEG", quality=85)
+        return buffer.getvalue()
+
+    def test_the_first_size_that_fits_is_used_at_quality_85(self) -> None:
+        source = image_bytes(1, size=(2000, 2000))
+
+        assert lens_shrink(source, limit=10**9) == self._encoded(source, 1024)
+
+    @pytest.mark.parametrize("side", [1024, 800, 640, 480])
+    def test_a_photo_is_shrunk_just_enough_to_fit(self, side: int) -> None:
+        source = image_bytes(1, size=(2000, 2000))
+        limit = len(self._encoded(source, side))
+
+        with Image.open(io.BytesIO(lens_shrink(source, limit=limit))) as shrunk:
+            assert max(shrunk.size) == side
+
+    def test_a_photo_that_never_fits_ends_up_at_the_smallest_size(self) -> None:
+        source = image_bytes(1, size=(2000, 2000))
+
+        with Image.open(io.BytesIO(lens_shrink(source, limit=1))) as shrunk:
+            assert max(shrunk.size) == 480
+
+    def test_a_picture_with_transparency_can_still_be_uploaded(self) -> None:
+        assert lens_shrink(rgba_png()).startswith(b"\xff\xd8")
+
+    def test_an_answer_with_no_visual_matches_has_none(self) -> None:
+        assert parse_visual_matches({}) == []
+
+    def test_a_match_nobody_can_request_does_not_hide_the_ones_after_it(self) -> None:
+        body = {
+            "visual_matches": [
+                {"link": "https://p/1", "image": "x-raw-image:///a"},
+                {"link": "https://p/2", "image": "https://cdn.example/2.jpg", "title": "Two"},
+            ]
+        }
+
+        assert parse_visual_matches(body) == [
+            Match(MatchKind.PARTIAL, "https://cdn.example/2.jpg", "https://p/2", "Two")
+        ]
+
+    def test_the_same_page_and_image_named_twice_is_one_match(self) -> None:
+        entry = {"link": "https://p/1", "image": "https://cdn.example/1.jpg", "title": "One"}
+        body = {"visual_matches": [entry, entry, {**entry, "link": "https://p/other"}, entry]}
+
+        assert [m.page_url for m in parse_visual_matches(body)] == [
+            "https://p/1",
+            "https://p/other",
+        ]
+
+    def test_a_match_keeps_its_title(self) -> None:
+        body = {"visual_matches": [{"link": "https://p/1", "image": "https://c/1.jpg"}]}
+
+        assert parse_visual_matches(body)[0].title is None
+        body["visual_matches"][0]["title"] = "One"
+        assert parse_visual_matches(body)[0].title == "One"
+
+    def test_an_engine_built_with_no_key_refuses_to_search(self) -> None:
+        with pytest.raises(LensMissingApiKey):
+            LensSearchEngine().search([image_bytes(1)])
+
+    def test_the_default_timeout_is_ninety_seconds(self) -> None:
+        assert LensSearchEngine()._client.timeout == httpx.Timeout(90.0)
+        assert LensSearchEngine(timeout=5)._client.timeout == httpx.Timeout(5)
+
+    def test_prices_are_those_of_the_serpapi_plan(self) -> None:
+        engine = LensSearchEngine()
+
+        assert engine.estimated_cost(1250) == 15.0
+        assert engine.estimated_cost(251) == 0.01
+        assert engine.estimated_cost(1, already_used=250) == 0.01
+
+
+class TestPricing:
+    @pytest.mark.parametrize(
+        ("units", "used", "free", "price", "expected"),
+        [
+            (100, 0, 250, 15.0, 0.0),
+            (250, 0, 250, 15.0, 0.0),
+            (251, 0, 250, 15.0, 0.01),
+            (250, 1, 250, 15.0, 0.01),
+            (252, 0, 250, 15.0, 0.03),
+            (10, 250, 250, 15.0, 0.15),
+            (1000, 250, 250, 15.0, 15.0),
+            (1, 0, 0, 3.5, 0.0),
+            (3, 0, 0, 3.5, 0.01),
+            (1000, 0, 0, 3.5, 3.5),
+        ],
+    )
+    def test_only_what_exceeds_the_free_tier_is_billed(
+        self, units: int, used: int, free: int, price: float, expected: float
+    ) -> None:
+        assert estimated_cost(units, used, free, price) == expected
+
+    def test_the_price_is_rounded_to_cents(self) -> None:
+        assert estimated_cost(7, 0, 0, 3.5) == 0.02
+        assert str(estimated_cost(7, 0, 0, 3.5)) == "0.02"
+
+
+@pytest.fixture
+def echo_server(tmp_path: Path) -> Iterator[tuple[Path, str, dict[str, str]]]:
+    """Serves a folder, redirects `/redirect` to `/photo.png`, and remembers who asked."""
+    root = tmp_path / "echo"
+    root.mkdir()
+    asked: dict[str, str] = {}
+
+    class Handler(http.server.SimpleHTTPRequestHandler):
+        def __init__(self, *a: object, **kw: object) -> None:
+            super().__init__(*a, directory=str(root), **kw)  # type: ignore[arg-type]
+
+        def do_GET(self) -> None:
+            asked["agent"] = self.headers.get("User-Agent", "")
+            if self.path == "/redirect":
+                self.send_response(302)
+                self.send_header("Location", "/photo.png")
+                self.end_headers()
+            elif self.path == "/untyped":
+                body = (root / "photo.png").read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                super().do_GET()
+
+        def log_message(self, *a: object) -> None:
+            pass
+
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    yield root, f"http://127.0.0.1:{httpd.server_address[1]}", asked
+    httpd.shutdown()
+
+
+class TestHttpFetcherDetails:
+    def test_it_introduces_itself_and_follows_a_redirect(
+        self, echo_server: tuple[Path, str, dict[str, str]]
+    ) -> None:
+        root, base, asked = echo_server
+        (root / "photo.png").write_bytes(image_bytes(1))
+
+        with HttpImageFetcher() as fetcher:
+            assert fetcher.fetch(f"{base}/redirect") == image_bytes(1)
+
+        assert asked["agent"] == USER_AGENT
+
+    def test_an_answer_that_does_not_say_what_it_is_is_not_an_image(
+        self, echo_server: tuple[Path, str, dict[str, str]]
+    ) -> None:
+        root, base, _ = echo_server
+        (root / "photo.png").write_bytes(image_bytes(1))
+
+        with HttpImageFetcher() as fetcher:
+            assert fetcher.fetch(f"{base}/untyped") is None
+
+    def test_a_picture_exactly_at_the_size_limit_is_still_taken(
+        self, echo_server: tuple[Path, str, dict[str, str]], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        root, base, _ = echo_server
+        monkeypatch.setattr(http_fetcher, "MAX_BYTES", 64)
+        (root / "exact.png").write_bytes(b"x" * 64)
+        (root / "over.png").write_bytes(b"x" * 65)
+
+        with HttpImageFetcher() as fetcher:
+            assert fetcher.fetch(f"{base}/exact.png") == b"x" * 64
+            assert fetcher.fetch(f"{base}/over.png") is None
+
+    def test_a_host_with_no_crawler_entry_is_asked_as_everyone_is(
+        self, echo_server: tuple[Path, str, dict[str, str]]
+    ) -> None:
+        root, base, asked = echo_server
+        (root / "photo.png").write_bytes(image_bytes(1))
+
+        with HttpImageFetcher(crawler_hosts={"elsewhere.example": "crawler/1"}) as fetcher:
+            fetcher.fetch(f"{base}/photo.png")
+
+        assert asked["agent"] == USER_AGENT
+
+    def test_the_timeout_is_twenty_seconds_unless_told_otherwise(self) -> None:
+        assert HttpImageFetcher()._client.timeout == httpx.Timeout(20.0)
+        assert HttpImageFetcher(timeout=3)._client.timeout == httpx.Timeout(3)
+
+
+class TestLocalFilesDetails:
+    def test_nothing_has_been_taken_before_the_first_pass(self, tmp_path: Path) -> None:
+        assert LocalPhotoSource(tmp_path, tmp_path).taken == 0
+
+    def test_a_zip_is_unpacked_into_the_workspace(self, tmp_path: Path) -> None:
+        archive = tmp_path / "export.zip"
+        with zipfile.ZipFile(archive, "w") as zf:
+            zf.writestr("media/posts/a.png", image_bytes(1))
+
+        list(LocalPhotoSource(archive, tmp_path / "work").photos())
+
+        assert (tmp_path / "work" / "extracted" / "media" / "posts" / "a.png").exists()
+
+    def test_a_folder_that_happens_to_be_named_like_a_zip_is_read_as_a_folder(
+        self, tmp_path: Path
+    ) -> None:
+        folder = tmp_path / "photos.zip"
+        folder.mkdir()
+        (folder / "a.png").write_bytes(image_bytes(1))
+
+        assert len(list(LocalPhotoSource(folder, tmp_path / "work").photos())) == 1
+
+    def test_a_single_file_that_is_not_a_zip_is_not_unpacked(self, tmp_path: Path) -> None:
+        single = tmp_path / "a.png"
+        single.write_bytes(image_bytes(1))
+
+        assert list(LocalPhotoSource(single, tmp_path / "work").photos()) == []
+        assert not (tmp_path / "work").exists()
+
+
+class TestSqliteDetails:
+    @staticmethod
+    def _store(repository: SqliteRepository, *paths: str) -> None:
+        for path in paths:
+            repository.add(Photo(path=path, fingerprint=Fingerprint("ff00ff00ff00ff00")))
+        repository.assign_groups({i: i for i, _ in repository.fingerprints()})
+
+    @staticmethod
+    def _found_on_the_first(repository: SqliteRepository) -> None:
+        repository.add_all(1, [Match(MatchKind.FULL, "https://ex.com/i.jpg", "https://ex.com/p")])
+        [(pending, _)] = repository.awaiting_verdict()
+        repository.record(pending.judged(0))
+
+    def test_a_match_reads_back_exactly_as_it_was_judged(
+        self, repository: SqliteRepository
+    ) -> None:
+        self._store(repository, "/a.png")
+        found = Match(MatchKind.PARTIAL, "https://ex.com/i.jpg", "https://ex.com/p", "A title")
+        repository.add_all(1, [found])
+        [(pending, _)] = repository.awaiting_verdict()
+        repository.record(pending.judged(11))
+
+        assert repository.matches_for(1) == [
+            Match(
+                MatchKind.PARTIAL,
+                "https://ex.com/i.jpg",
+                "https://ex.com/p",
+                "A title",
+                Verdict.LIKELY,
+                11,
+                id=1,
+            )
+        ]
+
+    def test_a_candidate_that_would_not_come_down_is_a_lead_with_its_title(
+        self, repository: SqliteRepository
+    ) -> None:
+        self._store(repository, "/a.png")
+        repository.add_all(1, [Match(MatchKind.FULL, "https://ex.com/i.jpg", None, "Titled")])
+        [(pending, _)] = repository.awaiting_verdict()
+        repository.record(pending.unreachable())
+
+        assert repository.leads() == [(1, Lead("https://ex.com/i.jpg", "Titled"))]
+
+    def test_the_folder_of_a_new_database_is_created_with_its_parents(self, tmp_path: Path) -> None:
+        with SqliteRepository(tmp_path / "one" / "two" / "imgtrail.db") as created:
+            assert created.counts().photos == 0
+
+        assert (tmp_path / "one" / "two" / "imgtrail.db").exists()
+
+    def test_the_connection_can_be_used_from_another_thread(
+        self, repository: SqliteRepository
+    ) -> None:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            assert pool.submit(repository.counts).result().photos == 0
+
+    def test_a_table_already_keyed_by_photo_and_engine_is_left_alone(self, tmp_path: Path) -> None:
+        database = tmp_path / "current.db"
+        SqliteRepository(database).close()
+        current = sqlite3.connect(database)
+        current.execute("ALTER TABLE searches ADD COLUMN note TEXT")
+        current.execute("ALTER TABLE responses ADD COLUMN note TEXT")
+        current.commit()
+        current.close()
+
+        SqliteRepository(database).close()
+
+        check = sqlite3.connect(database)
+        for table in ("searches", "responses"):
+            assert "note" in [row[1] for row in check.execute(f"PRAGMA table_info({table})")]
+        check.close()
+
+    def test_both_tables_are_migrated_even_when_the_first_is_already_current(
+        self, tmp_path: Path
+    ) -> None:
+        database = tmp_path / "half.db"
+        SqliteRepository(database).close()
+        half = sqlite3.connect(database)
+        half.executescript(
+            """DROP TABLE responses;
+               CREATE TABLE responses (group_id INTEGER PRIMARY KEY, engine TEXT NOT NULL,
+                                       payload TEXT NOT NULL);"""
+        )
+        half.commit()
+        half.close()
+
+        with SqliteRepository(database) as migrated:
+            migrated.save(1, "google-vision", "a")
+            migrated.save(1, "google-lens", "b")
+
+            assert len(migrated.answers_for(1)) == 2
+
+    def test_representatives_cover_every_group_unless_asked_for_the_blank_ones(
+        self, repository: SqliteRepository
+    ) -> None:
+        self._store(repository, "/a.png", "/b.png")
+        self._found_on_the_first(repository)
+
+        assert [p.id for p in repository.representatives()] == [1, 2]
+        assert [p.id for p in repository.representatives(only_blank=True)] == [2]
+
+    def test_representatives_can_be_kept_to_one_folder(self, repository: SqliteRepository) -> None:
+        self._store(repository, "/a.png", "/b.png")
+
+        assert [p.path for p in repository.representatives(under="/b")] == ["/b.png"]
+
+    def test_a_representative_is_its_own_group(self, repository: SqliteRepository) -> None:
+        self._store(repository, "/a.png", "/b.png")
+
+        assert [(p.id, p.group_id) for p in repository.representatives()] == [(1, 1), (2, 2)]
+
+    def test_awaiting_search_defaults_to_every_group_nobody_searched(
+        self, repository: SqliteRepository
+    ) -> None:
+        self._store(repository, "/a.png", "/b.png")
+        self._found_on_the_first(repository)
+
+        assert [p.id for p in repository.representatives_awaiting_search()] == [1, 2]
+
+    def test_awaiting_search_without_an_engine_leaves_out_what_any_engine_searched(
+        self, repository: SqliteRepository
+    ) -> None:
+        self._store(repository, "/a.png", "/b.png")
+        repository.mark_searched(1, "google-vision")
+
+        assert [p.id for p in repository.representatives_awaiting_search()] == [2]
+        assert [p.id for p in repository.representatives_awaiting_search(engine="other")] == [1, 2]
+
+    def test_awaiting_search_honours_the_blank_filter_with_and_without_an_engine(
+        self, repository: SqliteRepository
+    ) -> None:
+        self._store(repository, "/a.png", "/b.png")
+        self._found_on_the_first(repository)
+
+        assert [p.id for p in repository.representatives_awaiting_search(only_blank=True)] == [2]
+        found = repository.representatives_awaiting_search(engine="other", only_blank=True)
+        assert [p.id for p in found] == [2]
+
+    def test_awaiting_search_can_be_kept_to_one_folder(self, repository: SqliteRepository) -> None:
+        self._store(repository, "/a.png", "/b.png")
+
+        assert [p.id for p in repository.representatives_awaiting_search(under="/b")] == [2]
+
+    def test_a_fragment_finds_photos_with_their_group(self, repository: SqliteRepository) -> None:
+        self._store(repository, "/a.png")
+        repository.add(Photo(path="/b.png", fingerprint=Fingerprint("ff00ff00ff00ff00")))
+        repository.assign_groups({1: 1, 2: 1})
+
+        assert [(p.id, p.path, p.group_id) for p in repository.matching("b.png")] == [
+            (2, "/b.png", 1)
+        ]
+
+    def test_the_summary_of_counts_carries_no_tally_of_its_own(
+        self, repository: SqliteRepository
+    ) -> None:
+        assert repository.counts().tally == {}
+
+    def test_several_photos_are_fetched_by_id_with_their_group(
+        self, repository: SqliteRepository
+    ) -> None:
+        self._store(repository, "/a.png")
+        repository.add(Photo(path="/b.png", fingerprint=Fingerprint("ff00ff00ff00ff00")))
+        repository.assign_groups({1: 1, 2: 1})
+
+        found = repository.by_ids([1, 2])
+
+        assert {i: (p.id, p.path, p.group_id) for i, p in found.items()} == {
+            1: (1, "/a.png", 1),
+            2: (2, "/b.png", 1),
+        }
+        assert repository.by_ids([]) == {}
