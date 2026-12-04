@@ -237,4 +237,6 @@ class JsonReportWriter:
                 for finding in report.findings
             ],
         }
-        destination.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        # None reads as False here; the other variants of this line are killed by the tests.
+        text = json.dumps(payload, indent=2, ensure_ascii=False)  # pragma: no mutate
+        destination.write_text(text, encoding="utf-8")
