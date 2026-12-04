@@ -259,8 +259,10 @@ class TestScan:
         assert code == 0
         assert ui.lines == [
             "[bold]3[/] images in the source",
-            "[bold]3[/] photos ([green]+3[/] new) → [bold]2[/] unique after dedupe "
-            "([dim]1 duplicate searches saved[/])",
+            (
+                "[bold]3[/] photos ([green]+3[/] new) → [bold]2[/] unique after dedupe "
+                "([dim]1 duplicate searches saved[/])"
+            ),
             "[bold]2[/] of [bold]2[/] unique photos searched on google-vision",
             "[green]1[/] confirmed · [yellow]0[/] likely · [dim]0 rejected, 0 unreachable[/]",
             f"\nDone. Run [bold]imgtrail report --data-dir {data(tmp_path)}[/] for the report.",
@@ -291,10 +293,14 @@ class TestScan:
 
         assert code == 0
         assert ui.lines[2:] == [
-            "[yellow]dry-run[/]: would run [bold]2[/] searches on google-vision. "
-            "Estimated cost [bold]$0.0[/] (1000 free per month, then $3.5/1000).",
-            "[dim]that would leave 2 of 2 searched on google-vision; "
-            "0 billed there this month so far.[/]",
+            (
+                "[yellow]dry-run[/]: would run [bold]2[/] searches on google-vision. "
+                "Estimated cost [bold]$0.0[/] (1000 free per month, then $3.5/1000)."
+            ),
+            (
+                "[dim]that would leave 2 of 2 searched on google-vision; "
+                "0 billed there this month so far.[/]"
+            ),
         ]
         assert not vision.closed
 
@@ -605,10 +611,14 @@ class TestReparse:
     ) -> None:
         assert run(tmp_path, "reparse", "--no-verify") == 0
         assert ui.lines == [
-            "[bold]0[/] candidates recovered from 2 google-vision answers "
-            "[dim](no search, no cost)[/]",
-            "[bold]0[/] candidates recovered from 2 google-lens answers "
-            "[dim](no search, no cost)[/]",
+            (
+                "[bold]0[/] candidates recovered from 2 google-vision answers "
+                "[dim](no search, no cost)[/]"
+            ),
+            (
+                "[bold]0[/] candidates recovered from 2 google-lens answers "
+                "[dim](no search, no cost)[/]"
+            ),
             f"\nDone. Run [bold]imgtrail --data-dir {data(tmp_path)} report[/] for the report.",
         ]
 
@@ -1042,8 +1052,10 @@ class TestParser:
                     "pHash distance below which two photos count as the same (default 6)",
                     "extra domain to exclude from results (repeatable)",
                     "search only photos nothing has been found on yet — where a second engine pays",
-                    "search every photo again, including ones already searched — "
-                    "you pay for them twice",
+                    (
+                        "search every photo again, including ones already searched — "
+                        "you pay for them twice"
+                    ),
                     "skip downloading candidates to confirm them",
                     "parallel downloads during verification (default 8)",
                 ],
