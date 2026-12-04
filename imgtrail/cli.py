@@ -169,7 +169,8 @@ def cmd_reparse(args: argparse.Namespace) -> int:
     data_dir = Path(args.data_dir)
     platforms = OWN_PLATFORMS | frozenset(args.ignore_domain or [])
     with _repository(data_dir) as repository, HttpImageFetcher() as fetcher:
-        seen = False
+        # Only truthiness is read: None and False are the same state.
+        seen = False  # pragma: no mutate
         for name in ("vision", "lens"):
             engine = _engine(name)
             stored = len(repository.all(engine.name))
@@ -241,10 +242,10 @@ def cmd_trace(args: argparse.Namespace) -> int:
             console.print(f"\n[bold]{engine_name} answered[/]")
             if engine_name == VisionSearchEngine.name:
                 told = explain(payload)
-                named += list(told.matches)
+                matches = list(told.matches)
                 if told.guess:
                     console.print(f'  [dim]best guess "{told.guess}"[/]')
-                console.print(f"  {len(told.matches)} candidates with an image to check")
+                console.print(f"  {len(matches)} candidates with an image to check")
                 if told.unnamed_pages:
                     console.print(
                         f"  [dim]{len(told.unnamed_pages)} pages named with no image — dropped, "
@@ -256,9 +257,9 @@ def cmd_trace(args: argparse.Namespace) -> int:
                         f"likeness is not a copy[/]"
                     )
             else:
-                matches = _engine(engine_name.removeprefix("google-")).parse(payload).matches
-                named += list(matches)
+                matches = list(_engine(engine_name.removeprefix("google-")).parse(payload).matches)
                 console.print(f"  {len(matches)} candidates with an image to check")
+            named += matches
 
         judged = {(m.page_url, m.image_url): m for m in repository.matches_for(group)}
         dropped = [
