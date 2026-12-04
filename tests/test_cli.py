@@ -146,7 +146,7 @@ class TestTrace:
         capsys.readouterr()
 
         assert run(tmp_path, "trace", ".png") == 1
-        out = capsys.readouterr().out
+        out = capsys.readouterr().out.replace("\n", "")
         assert "2 photos match" in out and "a.png" in out and "b.png" in out
 
     def test_a_photo_never_searched_says_so_instead_of_pretending(

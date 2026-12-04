@@ -43,6 +43,7 @@ imgtrail = "imgtrail.cli:main"
 
 [dependency-groups]
 dev = [
+    "mutmut==3.10.0",
     "mypy>=1.11",
     "pytest>=8",
     "pytest-cov>=5",
@@ -58,6 +59,7 @@ include = ["imgtrail", "tests", "README.md", "LICENSE"]
 
 [tool.ruff]
 line-length = 100
+extend-exclude = ["mutants"]
 target-version = "py311"
 
 [tool.ruff.lint]
@@ -102,6 +104,11 @@ follow_imports = "skip"
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q --strict-markers --strict-config"
+
+[tool.mutmut]
+source_paths = ["imgtrail/"]
+also_copy = ["tests/"]
+disable_mutation_types = ["string.lower", "string.upper"]
 
 [tool.coverage.run]
 source = ["imgtrail"]

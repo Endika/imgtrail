@@ -13,5 +13,6 @@ imgtrail-data/
 *.html
 findings.json
 .coverage
+mutants/
 coverage.xml
 htmlcov/
