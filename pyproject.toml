@@ -115,4 +115,5 @@ source = ["imgtrail"]
 branch = true
 
 [tool.coverage.report]
+fail_under = 97
 exclude_lines = ["pragma: no cover", "if TYPE_CHECKING:", "\\.\\.\\.", "raise NotImplementedError"]

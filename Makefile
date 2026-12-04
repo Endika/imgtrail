@@ -20,7 +20,10 @@ test:
 	$(RUN) pytest -q
 
 test-cov:
-	$(RUN) pytest --cov --cov-report=term-missing --cov-fail-under=85
+	$(RUN) pytest --cov --cov-report=term-missing
+	rm -rf dist
+	uv build
+	uv run --isolated --no-project --with dist/*.whl imgtrail --help >/dev/null
 
 mutation:
 	$(RUN) mutmut run
