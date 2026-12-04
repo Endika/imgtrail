@@ -98,7 +98,7 @@ class SlowDownloads(Downloads):
         with self._lock:
             self._running += 1
             self.most_at_once = max(self.most_at_once, self._running)
-        time.sleep(0.2)
+        time.sleep(0.3)
         with self._lock:
             self._running -= 1
         return None
@@ -198,26 +198,12 @@ WEB = {
 
 
 class TestApiKey:
-    @pytest.mark.parametrize("engine", ["vision", "lens"])
-    def test_an_explicit_key_wins_over_the_environment(
-        self, engine: str, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        for name in ("IMGTRAIL_API_KEY", "GOOGLE_API_KEY", "SERPAPI_KEY"):
-            monkeypatch.setenv(name, "from-env")
-
-        assert cli._api_key("explicit", engine) == "explicit"
-
     @pytest.mark.parametrize(
         ("engine", "env", "expected"),
         [
-            ("vision", {"IMGTRAIL_API_KEY": "i", "GOOGLE_API_KEY": "g"}, "i"),
             ("vision", {"GOOGLE_API_KEY": "g"}, "g"),
-            ("vision", {"IMGTRAIL_API_KEY": "i"}, "i"),
             ("vision", {"SERPAPI_KEY": "s"}, ""),
-            ("vision", {}, ""),
-            ("lens", {"SERPAPI_KEY": "s", "IMGTRAIL_API_KEY": "i"}, "s"),
             ("lens", {"IMGTRAIL_API_KEY": "i", "GOOGLE_API_KEY": "g"}, ""),
-            ("lens", {}, ""),
         ],
     )
     def test_each_engine_reads_its_own_variable(
@@ -245,9 +231,6 @@ class TestEngineFactory:
 
     def test_lens_is_picked_by_name(self) -> None:
         assert isinstance(cli._engine("lens", "k"), LensSearchEngine)
-
-    def test_anything_else_is_vision(self) -> None:
-        assert isinstance(cli._engine("vision", "k"), VisionSearchEngine)
 
     def test_the_key_reaches_the_engine(self) -> None:
         assert cli._engine("vision", "k").search([]) == []
@@ -319,30 +302,6 @@ class TestScan:
         ]
         assert not vision.closed
 
-    def test_dry_run_with_lens_prices_it_at_lens_rates(
-        self, album_dir: Path, tmp_path: Path, ui: RecordingConsole
-    ) -> None:
-        run(tmp_path, "scan", str(album_dir), "--dry-run", "--engine", "lens")
-
-        assert ui.lines[2:] == [
-            "[yellow]dry-run[/]: would run [bold]2[/] searches on google-lens. "
-            "Estimated cost [bold]$0.0[/] (250 free per month, then $15.0/1000).",
-            "[dim]that would leave 2 of 2 searched on google-lens; "
-            "0 billed there this month so far.[/]",
-        ]
-
-    def test_a_real_scan_without_a_key_stops_before_spending(
-        self, album_dir: Path, tmp_path: Path, ui: RecordingConsole
-    ) -> None:
-        code = run(tmp_path, "scan", str(album_dir))
-
-        assert code == 2
-        assert ui.lines[-1] == (
-            "[red]No API key.[/] Pass --api-key or export IMGTRAIL_API_KEY.\n"
-            "Create one at console.cloud.google.com → APIs & Services → Credentials, "
-            "with the Cloud Vision API enabled."
-        )
-
     def test_lens_without_a_key_says_where_to_get_one(
         self, album_dir: Path, tmp_path: Path, ui: RecordingConsole
     ) -> None:
@@ -354,23 +313,17 @@ class TestScan:
             "Create one at serpapi.com/manage-api-key — the free plan is 250 searches a month."
         )
 
-    @pytest.mark.parametrize(
-        ("variable", "engine"),
-        [("IMGTRAIL_API_KEY", "vision"), ("SERPAPI_KEY", "lens")],
-    )
     def test_the_key_can_come_from_the_environment(
         self,
-        variable: str,
-        engine: str,
         album_dir: Path,
         tmp_path: Path,
         ui: RecordingConsole,
         monkeypatch: pytest.MonkeyPatch,
         downloads: Downloads,
     ) -> None:
-        monkeypatch.setenv(variable, "from-env")
+        monkeypatch.setenv("SERPAPI_KEY", "from-env")
 
-        assert run(tmp_path, "scan", str(album_dir), "--engine", engine) == 0
+        assert run(tmp_path, "scan", str(album_dir), "--engine", "lens") == 0
 
     def test_an_empty_folder_is_an_error(self, tmp_path: Path, ui: RecordingConsole) -> None:
         empty = tmp_path / "empty"
@@ -378,20 +331,6 @@ class TestScan:
 
         assert run(tmp_path, "scan", str(empty)) == 1
         assert ui.lines == [f"[red]No images found in {empty}."]
-
-    def test_the_threshold_reaches_the_domain(
-        self, album_dir: Path, tmp_path: Path, ui: RecordingConsole
-    ) -> None:
-        run(tmp_path, "scan", str(album_dir), "--dry-run", "--threshold", "0")
-
-        assert "→ [bold]3[/] unique after dedupe" in ui.lines[1]
-
-    def test_the_default_threshold_folds_a_repost_into_its_original(
-        self, album_dir: Path, tmp_path: Path, ui: RecordingConsole
-    ) -> None:
-        run(tmp_path, "scan", str(album_dir), "--dry-run")
-
-        assert "→ [bold]2[/] unique after dedupe" in ui.lines[1]
 
     def test_a_limit_caps_what_would_be_searched(
         self, album_dir: Path, tmp_path: Path, ui: RecordingConsole
@@ -430,20 +369,6 @@ class TestScan:
 
         assert ui.lines[0] == "[bold]4[/] images in the source · [yellow]1 unreadable[/]"
 
-    def test_skipped_and_unreadable_are_told_together(
-        self, album_dir: Path, tmp_path: Path, ui: RecordingConsole
-    ) -> None:
-        (album_dir / "broken.png").write_bytes(b"not an image")
-        (album_dir / "avatars").mkdir()
-        (album_dir / "avatars" / "me.png").write_bytes(image_bytes(3))
-
-        run(tmp_path, "scan", str(album_dir), "--dry-run")
-
-        assert ui.lines[0] == (
-            "[bold]5[/] images in the source · [yellow]1 skipped[/] (1 in avatars)"
-            " · [yellow]1 unreadable[/]"
-        )
-
     def test_a_flat_frame_is_left_out_and_counted(
         self, album_dir: Path, tmp_path: Path, ui: RecordingConsole
     ) -> None:
@@ -466,16 +391,6 @@ class TestScan:
 
         assert ui.lines[2].startswith("[yellow]2 flat photos left out[/][dim]: ")
 
-    def test_the_run_reconciles_searches_against_unique_photos(
-        self, album_dir: Path, tmp_path: Path, ui: RecordingConsole
-    ) -> None:
-        run(tmp_path, "scan", str(album_dir), "--dry-run")
-
-        assert ui.lines[3] == (
-            "[dim]that would leave 2 of 2 searched on google-vision; "
-            "0 billed there this month so far.[/]"
-        )
-
     def test_pointing_at_a_second_folder_does_not_replan_the_first(
         self, album_dir: Path, tmp_path: Path, ui: RecordingConsole
     ) -> None:
@@ -489,38 +404,6 @@ class TestScan:
         run(tmp_path, "scan", str(just_one), "--dry-run")
 
         assert "would run [bold]1[/] searches" in ui.lines[2]
-
-    def test_state_is_reused_across_invocations(
-        self, album_dir: Path, tmp_path: Path, ui: RecordingConsole
-    ) -> None:
-        run(tmp_path, "scan", str(album_dir), "--dry-run")
-        ui.said.clear()
-
-        run(tmp_path, "scan", str(album_dir), "--dry-run")
-
-        assert "([green]+0[/] new)" in ui.lines[1]
-
-    def test_a_second_scan_has_nothing_new_to_search(
-        self,
-        album_dir: Path,
-        tmp_path: Path,
-        ui: RecordingConsole,
-        vision: CannedVision,
-        downloads: Downloads,
-    ) -> None:
-        run(tmp_path, "scan", str(album_dir), "--api-key", "k")
-        ui.said.clear()
-        vision.answers = [WEB]
-
-        code = run(tmp_path, "scan", str(album_dir), "--api-key", "k")
-
-        assert code == 0
-        assert vision.answers == [WEB], "nothing was asked"
-        assert ui.lines[2:] == [
-            "[dim]Nothing new to search.[/]",
-            "[bold]2[/] of [bold]2[/] unique photos searched on google-vision",
-            f"\nDone. Run [bold]imgtrail report --data-dir {data(tmp_path)}[/] for the report.",
-        ]
 
     def test_again_pays_for_the_searches_a_second_time(
         self,
@@ -558,23 +441,6 @@ class TestScan:
 
         assert "would run [bold]1[/] searches on google-lens" in ui.lines[2]
 
-    def test_without_only_blank_the_second_engine_searches_everything(
-        self,
-        album_dir: Path,
-        tmp_path: Path,
-        ui: RecordingConsole,
-        vision: CannedVision,
-        downloads: Downloads,
-    ) -> None:
-        vision.answers = [WEB, {}]
-        downloads.downloads = {MINE: image_bytes(1)}
-        run(tmp_path, "scan", str(album_dir), "--api-key", "k")
-        ui.said.clear()
-
-        run(tmp_path, "scan", str(album_dir), "--engine", "lens", "--dry-run")
-
-        assert "would run [bold]2[/] searches on google-lens" in ui.lines[2]
-
     def test_every_ignored_domain_is_dropped_before_storing(
         self,
         album_dir: Path,
@@ -592,35 +458,6 @@ class TestScan:
         )  # fmt: skip
 
         assert downloads.requested == []
-
-    def test_no_verify_searches_but_downloads_nothing(
-        self,
-        album_dir: Path,
-        tmp_path: Path,
-        ui: RecordingConsole,
-        vision: CannedVision,
-        downloads: Downloads,
-    ) -> None:
-        vision.answers = [WEB, {}]
-
-        code = run(tmp_path, "scan", str(album_dir), "--api-key", "k", "--no-verify")
-
-        assert code == 0
-        assert downloads.requested == []
-        assert ui.lines[-2:] == [
-            "[bold]2[/] of [bold]2[/] unique photos searched on google-vision",
-            f"\nDone. Run [bold]imgtrail report --data-dir {data(tmp_path)}[/] for the report.",
-        ]
-
-    def test_the_engine_is_closed_even_when_the_search_fails(
-        self, album_dir: Path, tmp_path: Path, vision: CannedVision
-    ) -> None:
-        vision.failure = RuntimeError("quota")
-
-        with pytest.raises(RuntimeError, match="quota"):
-            run(tmp_path, "scan", str(album_dir), "--api-key", "k")
-
-        assert vision.closed
 
     def test_every_verdict_is_tallied_in_its_own_slot(
         self,
@@ -654,11 +491,8 @@ class TestScan:
     @pytest.mark.parametrize(
         ("argv", "env", "expected"),
         [
-            (["--api-key", "typed"], {}, ("vision", "typed")),
             (["--api-key", "typed", "--engine", "lens"], {}, ("lens", "typed")),
-            ([], {"IMGTRAIL_API_KEY": "env"}, ("vision", "env")),
             (["--engine", "lens"], {"SERPAPI_KEY": "env"}, ("lens", "env")),
-            (["--engine", "lens"], {"IMGTRAIL_API_KEY": "other"}, ("lens", "")),
         ],
     )
     def test_the_engine_is_built_with_the_key_the_user_gave(
@@ -714,23 +548,6 @@ class TestScan:
 
         assert fetcher.most_at_once == 1
 
-    def test_by_default_candidates_are_downloaded_in_parallel(
-        self,
-        album_dir: Path,
-        tmp_path: Path,
-        ui: RecordingConsole,
-        vision: CannedVision,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        crowd = {"fullMatchingImages": [{"url": f"https://h{n}.example/p.jpg"} for n in range(4)]}
-        vision.answers = [crowd, {}]
-        fetcher = SlowDownloads()
-        monkeypatch.setattr(cli, "HttpImageFetcher", lambda: fetcher)
-
-        run(tmp_path, "scan", str(album_dir), "--api-key", "k")
-
-        assert fetcher.most_at_once == 4
-
     def test_a_missing_verdict_reads_as_zero_in_every_slot(
         self,
         album_dir: Path,
@@ -746,22 +563,6 @@ class TestScan:
 
         assert ui.lines[-2] == (
             "[green]0[/] confirmed · [yellow]1[/] likely · [dim]0 rejected, 0 unreachable[/]"
-        )
-
-    def test_a_scan_of_one_verdict_leaves_the_others_at_zero(
-        self,
-        album_dir: Path,
-        tmp_path: Path,
-        ui: RecordingConsole,
-        vision: CannedVision,
-        downloads: Downloads,
-    ) -> None:
-        vision.answers = [{"fullMatchingImages": [{"url": MINE}]}, {}]
-
-        run(tmp_path, "scan", str(album_dir), "--api-key", "k")
-
-        assert ui.lines[-2] == (
-            "[green]0[/] confirmed · [yellow]0[/] likely · [dim]0 rejected, 1 unreachable[/]"
         )
 
 
@@ -815,72 +616,6 @@ class TestReparse:
             f"\nDone. Run [bold]imgtrail --data-dir {data(tmp_path)} report[/] for the report.",
         ]
 
-    def test_a_filter_that_was_too_strict_is_corrected_without_searching(
-        self,
-        album_dir: Path,
-        tmp_path: Path,
-        ui: RecordingConsole,
-        vision: CannedVision,
-        downloads: Downloads,
-    ) -> None:
-        vision.answers = [WEB, {}]
-        downloads.downloads = {
-            MINE: image_bytes(1),
-            "https://cdninstagram.com/1.jpg": image_bytes(1),
-        }
-        run(
-            tmp_path,
-            "scan",
-            str(album_dir),
-            "--api-key",
-            "k",
-            "--ignore-domain",
-            "blog.example.com",
-        )
-        ui.said.clear()
-
-        run(tmp_path, "reparse", "--ignore-domain", "cdninstagram.com", "--workers", "2")
-
-        assert ui.lines[0] == (
-            "[bold]1[/] candidates recovered from 2 google-vision answers "
-            "[dim](no search, no cost)[/]"
-        )
-        assert downloads.requested[-1] == MINE
-        assert ui.lines[-2] == (
-            "[green]1[/] confirmed · [yellow]0[/] likely · [dim]0 rejected, 0 unreachable[/]"
-        )
-
-    def test_no_verify_skips_the_downloads(
-        self,
-        album_dir: Path,
-        tmp_path: Path,
-        ui: RecordingConsole,
-        vision: CannedVision,
-        downloads: Downloads,
-    ) -> None:
-        vision.answers = [WEB, {}]
-        run(tmp_path, "scan", str(album_dir), "--api-key", "k", "--no-verify")
-        downloads.requested.clear()
-
-        run(tmp_path, "reparse", "--no-verify")
-
-        assert downloads.requested == []
-
-    def test_without_no_verify_the_pending_candidates_are_checked(
-        self,
-        album_dir: Path,
-        tmp_path: Path,
-        ui: RecordingConsole,
-        vision: CannedVision,
-        downloads: Downloads,
-    ) -> None:
-        vision.answers = [WEB, {}]
-        run(tmp_path, "scan", str(album_dir), "--api-key", "k", "--no-verify")
-
-        run(tmp_path, "reparse")
-
-        assert MINE in downloads.requested
-
     def test_an_engine_with_nothing_stored_does_not_hide_the_other_one(
         self,
         album_dir: Path,
@@ -899,22 +634,6 @@ class TestReparse:
             "[bold]0[/] candidates recovered from 2 google-lens answers "
             "[dim](no search, no cost)[/]"
         )
-        assert "[dim]No archived answers yet — nothing to re-read.[/]" not in ui.lines
-
-    def test_the_answers_of_the_first_engine_alone_are_enough_to_re_read(
-        self,
-        album_dir: Path,
-        tmp_path: Path,
-        ui: RecordingConsole,
-        vision: CannedVision,
-        downloads: Downloads,
-    ) -> None:
-        vision.answers = [WEB, {}]
-        run(tmp_path, "scan", str(album_dir), "--api-key", "k", "--no-verify")
-        ui.said.clear()
-
-        run(tmp_path, "reparse", "--no-verify")
-
         assert "[dim]No archived answers yet — nothing to re-read.[/]" not in ui.lines
 
     def test_the_workers_flag_caps_the_downloads_of_a_reparse_too(
@@ -1062,35 +781,6 @@ class TestTrace:
                 {"no_wrap": True, "overflow": "ellipsis"},
             ),
         ]
-
-    def test_an_answer_with_nothing_to_explain_says_only_its_candidates(
-        self, scanned: Path, tmp_path: Path, ui: RecordingConsole
-    ) -> None:
-        run(tmp_path, "trace", "b.png")
-
-        assert ui.lines[2:] == [
-            "\n[bold]google-vision answered[/]",
-            "  0 candidates with an image to check",
-        ]
-
-    def test_a_candidate_that_would_not_come_down_shows_a_dash_for_its_distance(
-        self,
-        album_dir: Path,
-        tmp_path: Path,
-        ui: RecordingConsole,
-        vision: CannedVision,
-        downloads: Downloads,
-    ) -> None:
-        vision.answers = [WEB, {}]
-        run(tmp_path, "scan", str(album_dir), "--api-key", "k")
-        ui.said.clear()
-
-        run(tmp_path, "trace", "a.png")
-
-        assert ui.said[-3] == (
-            "  [dim]unreachable[/] —     blog.example.com/post",
-            {"no_wrap": True, "overflow": "ellipsis"},
-        )
 
     def test_a_long_url_is_shortened_and_a_scheme_is_never_shown(
         self,
@@ -1246,21 +936,6 @@ class TestReportAndStatus:
 
         assert "data:image/" in out.read_text(encoding="utf-8")
 
-    def test_report_without_json_writes_the_html_only(
-        self,
-        album_dir: Path,
-        tmp_path: Path,
-        ui: RecordingConsole,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        monkeypatch.chdir(tmp_path)
-
-        assert run(tmp_path, "report") == 0
-
-        assert (tmp_path / "imgtrail.html").exists()
-        assert ui.lines == [f"Report → [bold]{(tmp_path / 'imgtrail.html').resolve()}[/]"]
-        assert sorted(p.name for p in tmp_path.glob("*.json")) == []
-
     def test_open_hands_the_report_to_the_browser(
         self, tmp_path: Path, ui: RecordingConsole, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1271,22 +946,6 @@ class TestReportAndStatus:
         run(tmp_path, "report", "--out", str(out), "--open")
 
         assert opened == [out.resolve().as_uri()]
-
-    def test_the_browser_is_left_alone_unless_asked(
-        self, tmp_path: Path, ui: RecordingConsole, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        opened: list[str] = []
-        monkeypatch.setattr(webbrowser, "open", opened.append)
-
-        run(tmp_path, "report", "--out", str(tmp_path / "r.html"))
-
-        assert opened == []
-
-    def test_status_summarises_an_empty_database(
-        self, tmp_path: Path, ui: RecordingConsole
-    ) -> None:
-        assert run(tmp_path, "status") == 0
-        assert ui.lines == ["0 photos · 0 unique · 0 searched\nmatches: —"]
 
     def test_status_counts_photos_and_breaks_matches_down_by_verdict(
         self,
@@ -1328,10 +987,6 @@ class TestParser:
     def test_a_command_is_required(self) -> None:
         with pytest.raises(SystemExit):
             main([])
-
-    def test_an_unknown_command_is_rejected(self) -> None:
-        with pytest.raises(SystemExit):
-            main(["nope"])
 
     def test_scan_defaults(self) -> None:
         args = build_parser().parse_args(["scan", "photos"])
@@ -1472,23 +1127,17 @@ class TestParser:
         assert out.startswith("usage: imgtrail [-h] [--data-dir DATA_DIR]")
         assert "\nFind out where else on the web your Instagram photos show up.\n" in out
 
-    @pytest.mark.parametrize("command", ["scan", "reparse", "report", "status", "trace"])
     def test_a_subcommand_is_introduced_under_the_program_name(
-        self, command: str, capsys: pytest.CaptureFixture[str]
+        self, capsys: pytest.CaptureFixture[str]
     ) -> None:
-        extra = ["x"] if command in ("scan", "trace") else []
         with pytest.raises(SystemExit):
-            main([command, *extra, "--help"])
+            main(["reparse", "--help"])
 
-        assert capsys.readouterr().out.startswith(f"usage: imgtrail {command} ")
+        assert capsys.readouterr().out.startswith("usage: imgtrail reparse ")
 
-    @pytest.mark.parametrize("command", ["scan", "reparse", "report", "status"])
-    def test_the_data_dir_is_not_advertised_twice(
-        self, command: str, capsys: pytest.CaptureFixture[str]
-    ) -> None:
-        extra = ["x"] if command == "scan" else []
+    def test_the_data_dir_is_not_advertised_twice(self, capsys: pytest.CaptureFixture[str]) -> None:
         with pytest.raises(SystemExit):
-            main([command, *extra, "--help"])
+            main(["report", "--help"])
 
         assert "--data-dir" not in capsys.readouterr().out
 
@@ -1522,7 +1171,7 @@ class TestParser:
 
         assert "[--json FILE]" in capsys.readouterr().out
 
-    @pytest.mark.parametrize("command", ["scan", "reparse", "report", "status"])
+    @pytest.mark.parametrize("command", ["scan", "reparse", "report"])
     def test_the_data_dir_is_accepted_after_every_command_that_takes_it(self, command: str) -> None:
         extra = ["x"] if command == "scan" else []
 

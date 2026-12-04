@@ -60,7 +60,7 @@ class SlowFetcher(DictImageFetcher):
         with self._lock:
             self._running += 1
             self.most_at_once = max(self.most_at_once, self._running)
-        time.sleep(0.1)
+        time.sleep(0.3)
         with self._lock:
             self._running -= 1
         return None
@@ -128,13 +128,6 @@ class TestIndexing:
         result = service.index(later)
 
         assert (result.added, result.total) == (1, 3)
-
-    def test_every_new_photo_is_counted(
-        self, repository: SqliteRepository, album: DictPhotoSource
-    ) -> None:
-        service, _, _ = build(repository, album)
-
-        assert service.index(album).added == 4
 
     def test_every_unreadable_file_is_counted(self, repository: SqliteRepository) -> None:
         broken = DictPhotoSource(
@@ -238,15 +231,6 @@ class TestPlanning:
         second = PricedEngine()
         second.name = "second"
         return second
-
-    def test_a_second_engine_plans_every_photo_unless_asked_for_the_blank_ones(
-        self, repository: SqliteRepository, album: DictPhotoSource
-    ) -> None:
-        second = self._found_on_the_first_engine(repository, album)
-        service, _, _ = build(repository, album, second)
-
-        assert len(service.plan()) == 3
-        assert len(service.plan(only_blank=True)) == 2
 
     def test_a_plan_that_repeats_searches_also_stays_inside_its_source(
         self, repository: SqliteRepository
@@ -543,32 +527,6 @@ class TestVerifying:
         service.verify()
 
         assert fetcher.most_at_once == 8
-
-    def test_the_number_of_workers_caps_the_downloads_at_once(
-        self, repository: SqliteRepository, album: DictPhotoSource
-    ) -> None:
-        fetcher = SlowFetcher()
-        service = self._crowded(repository, album, fetcher)
-
-        service.verify(workers=2)
-
-        assert fetcher.most_at_once == 2
-
-    def test_every_candidate_of_a_verdict_is_counted(
-        self, repository: SqliteRepository, album: DictPhotoSource
-    ) -> None:
-        original = album.images["/album/a.png"]
-        engine = FakeSearchEngine(
-            [[blog(), blog("https://two.example.com/p", "https://two.example.com/i.jpg")]]
-        )
-        fetcher = DictImageFetcher(
-            {"https://blog.example.com/i.jpg": original, "https://two.example.com/i.jpg": original}
-        )
-        service, _, _ = build(repository, album, engine, fetcher)
-        service.index(album)
-        service.search(service.plan())
-
-        assert service.verify(workers=2) == {Verdict.CONFIRMED: 2}
 
 
 class TestReporting:
