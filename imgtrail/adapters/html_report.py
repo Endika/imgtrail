@@ -79,7 +79,7 @@ def _where(domains: Iterable[str | None]) -> str:
     counted = Counter(d for d in domains if d)
     if not counted:
         return ""
-    first = counted.most_common(1)[0][0]
+    [(first, _)] = counted.most_common(1)
     return first if len(counted) == 1 else f"{first} +{len(counted) - 1} more"
 
 
