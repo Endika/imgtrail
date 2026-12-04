@@ -45,7 +45,7 @@ from imgtrail.domain import (
 )
 from imgtrail.services import ReportService, ScanService
 
-from .conftest import DictImageFetcher, DictPhotoSource, FakeSearchEngine, image_bytes
+from .conftest import DictImageFetcher, DictPhotoSource, FakeSearchEngine, digest, image_bytes
 
 
 def rgba_png() -> bytes:
@@ -562,7 +562,7 @@ class TestVisionDetails:
         with Image.open(io.BytesIO(source)) as opened:
             opened.convert("RGB").save(expected, format="JPEG", quality=88)
 
-        assert shrink(source) == expected.getvalue()
+        assert digest(shrink(source)) == digest(expected.getvalue())
 
     def test_a_picture_with_transparency_can_still_be_uploaded(self) -> None:
         assert shrink(rgba_png()).startswith(b"\xff\xd8")
@@ -617,7 +617,7 @@ class TestSerpApiDetails:
     def test_the_first_size_that_fits_is_used_at_quality_85(self) -> None:
         source = image_bytes(1, size=(2000, 2000))
 
-        assert lens_shrink(source, limit=10**9) == self._encoded(source, 1024)
+        assert digest(lens_shrink(source, limit=10**9)) == digest(self._encoded(source, 1024))
 
     @pytest.mark.parametrize("side", [800, 640])
     def test_a_photo_is_shrunk_just_enough_to_fit(self, side: int) -> None:
