@@ -25,9 +25,11 @@ test-cov:
 	uv build
 	uv run --isolated --no-project --with dist/*.whl imgtrail --help >/dev/null
 
+# MUTANTS narrows the run to some mutmut name globs; the mutants left out are "not checked".
+# A timeout counts as caught, as in mutmut's own score.
 mutation:
-	$(RUN) mutmut run
-	test -z "$$($(RUN) mutmut results)"
+	$(RUN) mutmut run $(MUTANTS)
+	test -z "$$($(RUN) mutmut results | grep -v -e ': not checked$$' -e ': timeout$$')"
 
 check: lint format-check types test
 
